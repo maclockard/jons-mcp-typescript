@@ -229,8 +229,7 @@ This tells `uv` to use the Python environment from `/path/to/jons-mcp-typescript
 
 | Tool | Purpose |
 |------|---------|
-| `restart_server` | Restart TypeScript language server and daemon, then reload workspace projects in the background |
-| `workspace_status` | Inspect workspace preload progress, loaded projects, skipped projects, and failures |
+| `restart_server` | Restart TypeScript language server and formatter/linter daemon |
 
 ## Tool Examples
 
@@ -250,18 +249,12 @@ files, then use `document_symbols` or the semantic position-based tools.
 URI, one-based replacement range, and `newText` values, plus `totalEdits`. It
 does not write to disk by itself.
 
-For monorepos, start the server at the workspace root. The server auto-discovers
-`pnpm-workspace.yaml` and `package.json` workspaces, then preloads package
-`tsconfig.json` projects so `references`, `implementation`, and `preview_rename`
-can see across loaded packages. Preload runs in the background: `references` and
-`implementation` include a structured `WORKSPACE_PRELOAD_INCOMPLETE` warning
-while cross-package results may be incomplete, and `preview_rename` refuses to
-run until preload finishes successfully. Use `workspace_status` to see which
-projects loaded, which representative files are held open for vtsls, and the
-exact messages for failed packages. Re-run `restart_server` after fixing
-workspace manifests or package `tsconfig.json` files. Repos without supported
-workspace manifests or a root `tsconfig.json` may under-report cross-package
-semantic results.
+In monorepos, semantic tools such as `references`, `implementation`, and
+`preview_rename` are limited to the TypeScript project scope that vtsls can see
+for the probed file. A root solution `tsconfig.json` or editor-equivalent
+project setup can make more packages visible, but the server does not
+auto-index or preload every workspace package. Without that TypeScript project
+coverage, sibling or downstream packages may be omitted from semantic results.
 
 ### Position Inputs And Results
 
@@ -321,7 +314,7 @@ result = await fix_all(
 ### Preview Rename
 
 ```python
-# Preview a cross-project symbol rename without writing files
+# Preview a project-scoped symbol rename without writing files
 result = await preview_rename(
     file_path="/project/src/app.ts",
     line=12,
@@ -380,10 +373,10 @@ result = await preview_rename(
 
 - **Prettier**: Resolves `.prettierrc`, `.prettierrc.json`, `.prettierrc.js`, etc.
 - **ESLint**: Resolves `eslint.config.js` (flat config) or `.eslintrc.*`
-- **TypeScript**: Resolves `tsconfig.json`; monorepos with `pnpm-workspace.yaml`
-  or `package.json` workspaces preload package projects automatically in the
-  background. Representative files are intentionally kept open so vtsls retains
-  loaded package projects; use `workspace_status` to inspect preload details.
+- **TypeScript**: Uses vtsls and the TypeScript project that vtsls associates
+  with the probed file. In monorepos, cross-package semantic coverage depends
+  on your `tsconfig.json`/project-reference setup rather than server-side
+  workspace preloading.
 
 ## Development
 

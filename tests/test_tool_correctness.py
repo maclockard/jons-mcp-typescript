@@ -1,6 +1,5 @@
 """Unit tests for tool result normalization."""
 
-import asyncio
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -196,8 +195,6 @@ async def test_check_all_fails_on_eslint_error(monkeypatch, project_file):
 async def test_restart_server_restarts_language_server_and_daemon(monkeypatch):
     fake_vtsls = Restartable()
     fake_daemon = Restartable()
-    cancel_calls = 0
-    schedule_calls = []
     server.vtsls = fake_vtsls  # type: ignore[assignment]
     server.current_diagnostics["file:///x.ts"] = []
     server.pending_diagnostics_events["file:///x.ts"] = object()  # type: ignore[assignment]
@@ -209,28 +206,15 @@ async def test_restart_server_restarts_language_server_and_daemon(monkeypatch):
             lambda: fake_daemon,
         )
 
-        async def cancel():
-            nonlocal cancel_calls
-            cancel_calls += 1
-
-        async def schedule(client, project_root=None, *, reason: str = "startup"):
-            schedule_calls.append((client, project_root, reason))
-            return None
-
-        monkeypatch.setattr(server, "cancel_workspace_preload", cancel)
-        monkeypatch.setattr(server, "schedule_workspace_preload", schedule)
-
         result = await restart_server()
 
         assert fake_vtsls.restart_count == 1
         assert fake_daemon.restart_count == 1
-        assert cancel_calls == 1
-        assert schedule_calls == [(fake_vtsls, None, "restart")]
         assert server.current_diagnostics == {}
         assert server.pending_diagnostics_events == {}
         assert server.loaded_project_configs == set()
         assert server.project_file_configs == {}
-        assert "workspace preload is running in the background" in result
+        assert result == "TypeScript server and daemon restarted"
     finally:
         server.vtsls = None
         server.current_diagnostics.clear()
@@ -259,44 +243,25 @@ async def test_lifespan_shuts_down_vtsls_when_daemon_start_fails(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_lifespan_schedules_preload_without_blocking(monkeypatch):
+async def test_lifespan_starts_daemon_before_readiness(monkeypatch):
     with tempfile.TemporaryDirectory() as project_tmp:
         server._project_root = Path(project_tmp)
         FakeVtslsLifecycle.instances = []
         SuccessfulDaemonLifecycle.instances = []
-        preload_started = asyncio.Event()
-        preload_cancelled = asyncio.Event()
-        release_preload = asyncio.Event()
-
-        async def slow_preload(client, project_root=None):
-            preload_started.set()
-            try:
-                await release_preload.wait()
-            except asyncio.CancelledError:
-                preload_cancelled.set()
-                raise
-            return server.WorkspacePreloadStats()
 
         monkeypatch.setattr(server, "VtslsClient", FakeVtslsLifecycle)
         monkeypatch.setattr(server, "FormatterLinterDaemon", SuccessfulDaemonLifecycle)
-        monkeypatch.setattr(server, "preload_workspace_projects", slow_preload)
         try:
             async with server.lifespan(None):  # type: ignore[arg-type]
-                await asyncio.wait_for(preload_started.wait(), timeout=1)
                 assert SuccessfulDaemonLifecycle.instances[0].start_called is True
-                assert server.workspace_preload_state.status == "running"
 
-            assert preload_cancelled.is_set()
             assert SuccessfulDaemonLifecycle.instances[0].shutdown_called is True
             assert FakeVtslsLifecycle.instances[0].shutdown_called is True
         finally:
-            release_preload.set()
-            await server.cancel_workspace_preload()
             server._project_root = None
             server.vtsls = None
             server.daemon = None
             server.clear_project_load_cache()
-            server.reset_workspace_preload_state()
 
 
 @pytest.mark.asyncio

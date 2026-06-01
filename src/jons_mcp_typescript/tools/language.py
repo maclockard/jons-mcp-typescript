@@ -19,7 +19,6 @@ from ..schemas import (
     SymbolInfoResult,
     TypeInfoResult,
 )
-from ..semantic import navigation_item_key, reference_seeds_by_project
 from ..server import (
     close_file,
     ensure_project_loaded,
@@ -28,7 +27,6 @@ from ..server import (
     open_file,
     resolve_project_file,
     sync_open_file_content,
-    workspace_preload_warning,
 )
 from ..utils import (
     apply_pagination,
@@ -52,7 +50,7 @@ def _normalize_navigation_result(result: Any) -> NavigationResult:
         if item is None:
             continue
 
-        key = navigation_item_key(item)
+        key = _navigation_item_key(item)
         if key in seen:
             continue
         seen.add(key)
@@ -61,45 +59,14 @@ def _normalize_navigation_result(result: Any) -> NavigationResult:
     return NavigationResult.model_validate({"items": items, "totalItems": len(items)})
 
 
-def _normalize_navigation_results(results: list[Any]) -> NavigationResult:
-    """Normalize, sort, and dedupe multiple navigation result payloads."""
-    items: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str, str]] = set()
-    for result in results:
-        normalized = _normalize_navigation_result(result)
-        for item in normalized.model_dump(exclude_none=True)["items"]:
-            key = navigation_item_key(item)
-            if key in seen:
-                continue
-            seen.add(key)
-            items.append(item)
-
-    items.sort(key=_navigation_sort_key)
-    return NavigationResult.model_validate({"items": items, "totalItems": len(items)})
-
-
-def _with_navigation_warning(result: NavigationResult) -> NavigationResult:
-    warning = workspace_preload_warning()
-    if not warning:
-        return result
-    payload = result.model_dump(exclude_none=True)
-    payload["warnings"] = [warning]
-    return NavigationResult.model_validate(payload)
-
-
-def _references_payload_with_warning(payload: dict[str, Any]) -> dict[str, Any]:
-    warning = workspace_preload_warning()
-    if warning:
-        payload["warnings"] = [warning]
-    return payload
-
-
-def _navigation_sort_key(item: dict[str, Any]) -> tuple[str, int, int]:
-    range_obj = item.get("range") if isinstance(item.get("range"), dict) else {}
-    start = range_obj.get("start", {}) if isinstance(range_obj, dict) else {}
-    line = start.get("line", 0) if isinstance(start, dict) else 0
-    character = start.get("character", 0) if isinstance(start, dict) else 0
-    return (str(item.get("uri", "")), line, character)
+def _navigation_item_key(item: dict[str, Any]) -> tuple[str, str, str, str]:
+    """Return a stable dedupe key for a normalized navigation item."""
+    return (
+        str(item.get("uri", "")),
+        repr(item.get("range")),
+        repr(item.get("fullRange")),
+        repr(item.get("originRange")),
+    )
 
 
 def _normalize_navigation_item(raw_item: Any) -> dict[str, Any] | None:
@@ -239,19 +206,16 @@ async def implementation(
 ) -> NavigationResult:
     """Find implementations of interfaces or abstract classes.
 
-    In monorepos, this aggregates semantic results across packages inside the
-    configured project root. Start the MCP server at the monorepo root for
-    cross-package results; package-root servers cannot inspect sibling packages
-    outside the security boundary. The result includes warnings while workspace
-    project preload is incomplete and cross-package results may be partial.
+    Results come from the TypeScript project scope vtsls has loaded for the
+    probe file. In monorepos without a root solution tsconfig, this may not
+    include implementations in sibling or downstream packages.
 
     Args:
         file_path: Path to the TypeScript/JavaScript file
         line: One-based line number, matching editor/Read output.
         character: One-based column on that line.
 
-    Returns: NavigationResult with normalized target locations, one-based ranges,
-        and optional preload warnings.
+    Returns: NavigationResult with normalized target locations and one-based ranges.
     """
     project_file = resolve_project_file(file_path)
     client = await ensure_vtsls_indexed(file_path)
@@ -260,7 +224,7 @@ async def implementation(
     await open_file(client, project_file.path, file_uri)
 
     try:
-        origin_config = await ensure_project_loaded(client, project_file.path)
+        await ensure_project_loaded(client, project_file.path)
         result = await client.request(
             "textDocument/implementation",
             {
@@ -269,24 +233,7 @@ async def implementation(
             },
         )
 
-        results = [result]
-        for seed in await reference_seeds_by_project(client, file_uri, position):
-            if seed.config_key == origin_config:
-                continue
-            await open_file(client, seed.path, seed.uri)
-            try:
-                seed_result = await client.request(
-                    "textDocument/implementation",
-                    {
-                        "textDocument": {"uri": seed.uri},
-                        "position": seed.position,
-                    },
-                )
-            finally:
-                await close_file(client, seed.uri)
-            results.append(seed_result)
-
-        return _with_navigation_warning(_normalize_navigation_results(results))
+        return _normalize_navigation_result(result)
     finally:
         await close_file(client, file_uri)
 
@@ -312,7 +259,7 @@ async def references(
         offset: Number of results to skip
 
     Returns: ReferencesResult. Each item includes a file URI and one-based range.
-        The result includes warnings while workspace project preload is incomplete.
+        Results are limited to the TypeScript project scope vtsls can see.
     """
     project_file = resolve_project_file(file_path)
     client = await ensure_vtsls_indexed(file_path)
@@ -333,15 +280,13 @@ async def references(
 
         if not result:
             return ReferencesResult.model_validate(
-                _references_payload_with_warning(
-                    {
-                        "items": [],
-                        "totalItems": 0,
-                        "offset": offset,
-                        "limit": limit,
-                        "hasMore": False,
-                    }
-                )
+                {
+                    "items": [],
+                    "totalItems": 0,
+                    "offset": offset,
+                    "limit": limit,
+                    "hasMore": False,
+                }
             )
 
         # Sort by location
@@ -350,9 +295,7 @@ async def references(
         # Apply pagination
         paginated, metadata = apply_pagination(sorted_items, offset, limit)
         return ReferencesResult.model_validate(
-            _references_payload_with_warning(
-                {"items": lsp_result_to_public(paginated), **metadata}
-            )
+            {"items": lsp_result_to_public(paginated), **metadata}
         )
     finally:
         await close_file(client, file_uri)

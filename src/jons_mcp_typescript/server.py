@@ -7,9 +7,9 @@ import signal
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from fastmcp import FastMCP
 
@@ -18,20 +18,8 @@ from .daemon_client import FormatterLinterDaemon
 from .exceptions import DocumentSyncError, ProjectLoadError, VtslsNotInitializedError
 from .lsp_client import VtslsClient
 from .utils import resolve_project_path
-from .workspace import (
-    WorkspacePreloadStats,
-    discover_workspace_projects,
-)
 
 logger = logging.getLogger(__name__)
-
-WorkspacePreloadStatus = Literal[
-    "not_started",
-    "running",
-    "complete",
-    "failed",
-    "cancelled",
-]
 
 
 @dataclass
@@ -47,19 +35,6 @@ class DocumentState:
     content_hash: str
     is_open: bool = False
     open_count: int = 0
-
-
-@dataclass
-class WorkspacePreloadState:
-    """Track background workspace project preloading."""
-
-    status: WorkspacePreloadStatus = "not_started"
-    generation: int = 0
-    task: asyncio.Task[None] | None = None
-    stats: WorkspacePreloadStats = field(default_factory=WorkspacePreloadStats)
-    error: str | None = None
-    reason: str | None = None
-    open_file_uris: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -94,8 +69,6 @@ pending_diagnostics_events: dict[str, asyncio.Event] = {}  # uri -> event for wa
 _project_root: Path | None = None
 loaded_project_configs: set[str] = set()
 project_file_configs: dict[str, str] = {}
-workspace_preload_stats = WorkspacePreloadStats()
-workspace_preload_state = WorkspacePreloadState()
 
 
 def get_project_root() -> Path:
@@ -213,288 +186,14 @@ def clear_project_load_cache() -> None:
     project_file_configs.clear()
 
 
-def reset_workspace_preload_state() -> None:
-    """Reset workspace preload tracking when no preload task is active."""
-    global workspace_preload_stats, workspace_preload_state
-    workspace_preload_stats = WorkspacePreloadStats()
-    workspace_preload_state = WorkspacePreloadState()
-
-
-def _record_workspace_preload_stats(stats: WorkspacePreloadStats) -> None:
-    global workspace_preload_stats
-    stats.held_open_uris = sorted(workspace_preload_state.open_file_uris)
-    workspace_preload_stats = stats
-    workspace_preload_state.stats = stats
-
-
-async def schedule_workspace_preload(
-    client: VtslsClient,
-    project_root: Path | None = None,
-    *,
-    reason: str = "startup",
-) -> WorkspacePreloadState:
-    """Schedule workspace project preload in the background."""
-    await cancel_workspace_preload()
-    await close_workspace_preload_files(client)
-
-    root = (project_root or get_project_root()).expanduser().resolve(strict=True)
-    workspace_preload_state.generation += 1
-    generation = workspace_preload_state.generation
-    workspace_preload_state.status = "running"
-    workspace_preload_state.stats = WorkspacePreloadStats()
-    workspace_preload_state.error = None
-    workspace_preload_state.reason = reason
-    task = asyncio.create_task(
-        _run_workspace_preload(client, root, generation, reason),
-        name=f"workspace-preload-{generation}",
-    )
-    workspace_preload_state.task = task
-    logger.info("Scheduled workspace project preload in the background (%s)", reason)
-    return workspace_preload_state
-
-
-async def cancel_workspace_preload() -> None:
-    """Cancel and await the active workspace preload task, if present."""
-    task = workspace_preload_state.task
-    if task and not task.done():
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-    workspace_preload_state.task = None
-    await close_workspace_preload_files()
-
-
-async def close_workspace_preload_files(client: VtslsClient | None = None) -> None:
-    """Close files held open only to keep preloaded workspace projects active."""
-    close_client = client or vtsls
-    uris = sorted(workspace_preload_state.open_file_uris)
-    workspace_preload_state.open_file_uris.clear()
-    workspace_preload_state.stats.held_open_uris = []
-    workspace_preload_stats.held_open_uris = []
-    if not close_client:
-        return
-    for uri in uris:
-        await close_file(close_client, uri)
-
-
-def workspace_preload_warning() -> dict[str, Any] | None:
-    """Return a warning when cross-package semantic coverage may be incomplete."""
-    state = workspace_preload_state
-    stats = state.stats
-    total = len(stats.discovered_projects)
-    loaded = len(stats.loaded_projects)
-    failed = len(stats.failures)
-    skipped = len(stats.skipped_projects)
-    message: str | None = None
-    if state.status == "running":
-        progress = (
-            f" ({loaded}/{total} projects loaded)"
-            if total
-            else ""
-        )
-        message = (
-            "Workspace project preload is still running"
-            f"{progress}; cross-package semantic results may be incomplete."
-        )
-    elif state.status == "failed":
-        detail = f": {state.error}" if state.error else ""
-        message = (
-            "Workspace project preload failed"
-            f"{detail}; cross-package semantic results may be incomplete."
-        )
-    elif state.status == "cancelled":
-        message = (
-            "Workspace project preload was cancelled; cross-package semantic "
-            "results may be incomplete."
-        )
-    elif state.status == "complete" and stats.failures:
-        message = (
-            "Workspace project preload completed with "
-            f"{len(stats.failures)} project failure(s); cross-package semantic "
-            "results may be incomplete. Call workspace_status for details."
-        )
-    if message is None:
-        return None
-    return {
-        "code": "WORKSPACE_PRELOAD_INCOMPLETE",
-        "message": message,
-        "status": state.status,
-        "loadedProjects": loaded,
-        "totalProjects": total,
-        "failedProjects": failed,
-        "skippedProjects": skipped,
-        "detailsTool": "workspace_status",
-    }
-
-
-def workspace_preload_blocks_rename() -> str | None:
-    """Return an error string when preview_rename should not run."""
-    warning = workspace_preload_warning()
-    if not warning:
-        return None
-    return (
-        f"{warning['message']} preview_rename is disabled until workspace "
-        "preload completes successfully. Call workspace_status for details."
-    )
-
-
-def workspace_status_payload() -> dict[str, Any]:
-    """Return the current workspace preload status as a public payload."""
-    state = workspace_preload_state
-    stats = state.stats
-    failures = [
-        {
-            "project": project,
-            "representativeFile": stats.representative_files.get(project),
-            "message": message,
-        }
-        for project, message in sorted(stats.failures.items())
-    ]
-    return {
-        "status": state.status,
-        "generation": state.generation,
-        "reason": state.reason,
-        "error": state.error,
-        "totalProjects": len(stats.discovered_projects),
-        "loadedProjectCount": len(stats.loaded_projects),
-        "skippedProjectCount": len(stats.skipped_projects),
-        "failedProjectCount": len(stats.failures),
-        "discoveredProjects": stats.discovered_projects,
-        "loadedProjects": stats.loaded_projects,
-        "skippedProjects": stats.skipped_projects,
-        "failures": failures,
-        "representativeFiles": stats.representative_files,
-        "loadedConfigKeys": stats.loaded_config_keys,
-        "heldOpenRepresentativeUris": sorted(
-            workspace_preload_state.open_file_uris or set(stats.held_open_uris)
-        ),
-    }
-
-
-async def _run_workspace_preload(
-    client: VtslsClient,
-    project_root: Path,
-    generation: int,
-    reason: str,
-) -> None:
-    try:
-        stats = await preload_workspace_projects(client, project_root)
-    except asyncio.CancelledError:
-        if workspace_preload_state.generation == generation:
-            workspace_preload_state.status = "cancelled"
-            workspace_preload_state.error = None
-        logger.info("Workspace project preload cancelled (%s)", reason)
-        raise
-    except Exception as exc:
-        if workspace_preload_state.generation == generation:
-            workspace_preload_state.status = "failed"
-            workspace_preload_state.error = str(exc)
-        logger.exception("Workspace project preload failed (%s): %s", reason, exc)
-    else:
-        if workspace_preload_state.generation == generation:
-            workspace_preload_state.status = "complete"
-            workspace_preload_state.error = None
-            workspace_preload_state.stats = stats
-        logger.info(
-            "Workspace project preload complete (%s): %d loaded, %d skipped, %d failed",
-            reason,
-            len(stats.loaded_projects),
-            len(stats.skipped_projects),
-            len(stats.failures),
-        )
-    finally:
-        if workspace_preload_state.generation == generation:
-            workspace_preload_state.task = None
-
-
-async def preload_workspace_projects(
-    client: VtslsClient,
-    project_root: Path | None = None,
-) -> WorkspacePreloadStats:
-    """Best-effort preload of discovered workspace TypeScript projects."""
-    root = (project_root or get_project_root()).expanduser().resolve(strict=True)
-    projects = discover_workspace_projects(root)
-    stats = WorkspacePreloadStats(
-        discovered_projects=[
-            project.tsconfig_path.relative_to(root).as_posix()
-            for project in projects
-        ]
-    )
-    _record_workspace_preload_stats(stats)
-
-    logger.info("Discovered %d TypeScript workspace projects", len(projects))
-
-    for project in projects:
-        project_key = project.tsconfig_path.relative_to(root).as_posix()
-        representative = project.representative_file
-        stats.representative_files[project_key] = (
-            representative.relative_to(root).as_posix()
-            if representative is not None
-            else None
-        )
-        if representative is None:
-            stats.skipped_projects[project_key] = "No representative source file found"
-            logger.info("Skipping workspace project with no source file: %s", project_key)
-            _record_workspace_preload_stats(stats)
-            continue
-
-        file_uri = representative.as_uri()
-        opened = False
-        keep_open = False
-        try:
-            await open_file(client, representative, file_uri)
-            opened = True
-            config_key = await ensure_project_loaded(client, representative)
-            stats.loaded_config_keys[project_key] = config_key
-            _validate_preload_config_key(config_key, project.tsconfig_path)
-            stats.loaded_projects.append(project_key)
-            workspace_preload_state.open_file_uris.add(file_uri)
-            keep_open = True
-            logger.debug("Preloaded TypeScript workspace project: %s", project_key)
-        except Exception as exc:
-            stats.failures[project_key] = str(exc)
-            logger.warning(
-                "Failed to preload TypeScript workspace project %s: %s",
-                project_key,
-                exc,
-            )
-        finally:
-            if opened and not keep_open:
-                await close_file(client, file_uri)
-        _record_workspace_preload_stats(stats)
-
-    _record_workspace_preload_stats(stats)
-    return stats
-
-
-def _validate_preload_config_key(config_key: str, expected_tsconfig: Path) -> None:
-    expected = expected_tsconfig.expanduser().resolve(strict=True)
-    if config_key.startswith("inferred:"):
-        raise ProjectLoadError(
-            "Representative file loaded as an inferred TypeScript project "
-            f"instead of expected config {expected}"
-        )
-    try:
-        actual = Path(config_key).expanduser().resolve(strict=False)
-    except OSError as exc:
-        raise ProjectLoadError(
-            f"Loaded TypeScript config {config_key!r} could not be resolved"
-        ) from exc
-    if actual != expected:
-        raise ProjectLoadError(
-            f"Loaded TypeScript config {actual} but expected {expected}"
-        )
-
-
 async def ensure_project_loaded(client: VtslsClient, file_path: str | Path) -> str:
     """Ask tsserver to load the configured project containing file_path.
 
     vtsls can answer project-wide requests before tsserver has fully loaded the
     relevant configured project. A raw projectInfo request with file names forces
-    tsserver to build the project graph, which makes references, implementations,
-    rename edits, and hover/definition results complete enough to trust.
+    tsserver to build the project graph for that configured project. In
+    monorepos, this still only covers the project scope TypeScript can see for
+    the opened file.
 
     Args:
         client: The initialized VtslsClient.
@@ -801,8 +500,6 @@ async def lifespan(mcp: FastMCP) -> AsyncIterator[None]:
         await daemon.start()
         logger.info("Formatter/Linter daemon started")
 
-        await schedule_workspace_preload(vtsls, project_root, reason="startup")
-
         logger.info("MCP server initialization complete")
 
         # Yield control to the server
@@ -811,8 +508,6 @@ async def lifespan(mcp: FastMCP) -> AsyncIterator[None]:
     finally:
         # Shutdown
         logger.info("Shutting down MCP server...")
-
-        await cancel_workspace_preload()
 
         # Shutdown daemon first
         if daemon:
@@ -842,21 +537,11 @@ fresh TypeScript diagnostics for one file.
 
 `preview_rename` returns `edits`, a flat list of file URI, one-based replacement
 range, and `newText` values, plus `totalEdits`. It does not write files, so it
-is safe to call before deciding whether to apply edits. In monorepos,
-`implementation` and `preview_rename` aggregate semantic results across packages
-inside the configured project root after vtsls has loaded those package projects.
-This server auto-discovers `pnpm-workspace.yaml` and `package.json` workspaces
-and preloads package `tsconfig.json` projects in the background. Start it at the
-monorepo root for cross-package results; if started inside one package, sibling
-packages stay outside the security boundary. While preload is incomplete,
-`references` and `implementation` may include a structured
-`WORKSPACE_PRELOAD_INCOMPLETE` warning that cross-package results are
-incomplete, and `preview_rename` refuses to run until preload finishes
-successfully. Use `workspace_status` to inspect loaded projects, selected
-representative files, held-open files, and preload failures. After fixing
-tsconfig or workspace manifest issues, call `restart_server` to rerun preload in
-the background. Representative files are intentionally kept open so vtsls
-retains the loaded package projects.
+is safe to call before deciding whether to apply edits. In monorepos, semantic
+tools such as `references`, `implementation`, and `preview_rename` are limited
+to the TypeScript project scope vtsls can see for the probe file. They may
+under-report sibling or downstream packages unless the repository has a root
+solution tsconfig or another setup that makes those files visible to vtsls.
 
 Use `symbol_info` for quick hover-style signature/type text and docs at a
 position. Use `type_info_of_reference` when you need structured TypeScript

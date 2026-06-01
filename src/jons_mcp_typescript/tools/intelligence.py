@@ -12,9 +12,7 @@ from ..schemas import (
     RenamePreviewEdit,
     RenamePreviewError,
     RenamePreviewResult,
-    WorkspaceStatusResult,
 )
-from ..semantic import reference_seeds_by_project
 from ..server import (
     clear_diagnostics_for_uri,
     close_file,
@@ -98,12 +96,9 @@ async def preview_rename(
 ) -> RenamePreviewResult | RenamePreviewError:
     """Preview a symbol rename across the project without writing files.
 
-    In monorepos, this aggregates semantic rename edits across packages inside
-    the configured project root. Start the MCP server at the monorepo root for
-    cross-package rename previews; package-root servers cannot inspect or rename
-    sibling packages outside the security boundary. This tool returns an error
-    while workspace project preload is incomplete or failed, because partial
-    rename previews are unsafe.
+    Results come from the TypeScript project scope vtsls has loaded for the
+    probe file. In monorepos without a root solution tsconfig, the preview may
+    not include callers in sibling or downstream packages.
 
     Returns a normalized preview with:
     - edits: Flat list of file edits to apply
@@ -124,16 +119,13 @@ async def preview_rename(
     """
     project_file = resolve_project_file(file_path)
     client = await ensure_vtsls_indexed(file_path)
-    rename_block = server_state.workspace_preload_blocks_rename()
-    if rename_block:
-        return RenamePreviewError(error=rename_block)
 
     file_uri = project_file.uri
     position = public_position_to_lsp(line, character)
     await open_file(client, project_file.path, file_uri)
 
     try:
-        origin_config = await ensure_project_loaded(client, project_file.path)
+        await ensure_project_loaded(client, project_file.path)
 
         # Optional: Validate rename is possible
         try:
@@ -167,78 +159,11 @@ async def preview_rename(
             return RenamePreviewError(error="Rename failed")
 
         try:
-            rename_previews = [_normalize_rename_preview(result)]
+            return _normalize_rename_preview(result)
         except (TypeError, ValidationError):
             return RenamePreviewError(error="Rename returned unsupported edit shape")
-
-        for seed in await reference_seeds_by_project(client, file_uri, position):
-            if seed.config_key == origin_config:
-                continue
-            await open_file(client, seed.path, seed.uri)
-            try:
-                seed_result = await client.request(
-                    "textDocument/rename",
-                    {
-                        "textDocument": {"uri": seed.uri},
-                        "position": seed.position,
-                        "newName": new_name,
-                    },
-                )
-            except Exception as exc:
-                return RenamePreviewError(error=f"Rename aggregation failed: {exc}")
-            finally:
-                await close_file(client, seed.uri)
-
-            if not seed_result or not isinstance(seed_result, dict):
-                return RenamePreviewError(error="Rename failed")
-
-            try:
-                rename_previews.append(_normalize_rename_preview(seed_result))
-            except (TypeError, ValidationError):
-                return RenamePreviewError(
-                    error="Rename returned unsupported edit shape"
-                )
-
-        return _merge_rename_previews(rename_previews)
     finally:
         await close_file(client, file_uri)
-
-
-def _merge_rename_previews(
-    previews: list[RenamePreviewResult],
-) -> RenamePreviewResult:
-    edits_by_key: dict[tuple[str, int, int, int | None, int | None, str], RenamePreviewEdit] = {}
-    for preview in previews:
-        for edit in preview.edits:
-            edits_by_key.setdefault(_rename_edit_key(edit), edit)
-
-    edits = sorted(
-        edits_by_key.values(),
-        key=lambda edit: (
-            edit.uri,
-            edit.range.start.line,
-            edit.range.start.character,
-            edit.range.end.line if edit.range.end else edit.range.start.line,
-            edit.range.end.character
-            if edit.range.end
-            else edit.range.start.character,
-            edit.newText,
-        ),
-    )
-    return RenamePreviewResult(edits=edits, totalEdits=len(edits))
-
-
-def _rename_edit_key(
-    edit: RenamePreviewEdit,
-) -> tuple[str, int, int, int | None, int | None, str]:
-    return (
-        edit.uri,
-        edit.range.start.line,
-        edit.range.start.character,
-        edit.range.end.line if edit.range.end else None,
-        edit.range.end.character if edit.range.end else None,
-        edit.newText,
-    )
 
 
 def _normalize_rename_preview(result: dict[str, Any]) -> RenamePreviewResult:
@@ -310,37 +235,17 @@ def _rename_edits_for_uri(
 
 
 @mcp.tool()
-async def workspace_status(ctx: Context | None = None) -> WorkspaceStatusResult:
-    """Report workspace project preload status and failures.
-
-    Use this when `references` or `implementation` returns a
-    WORKSPACE_PRELOAD_INCOMPLETE warning, or when `preview_rename` refuses to
-    run because cross-package rename coverage is not safe yet. After fixing
-    workspace manifests or package tsconfig issues shown here, call
-    `restart_server` to rerun preload.
-
-    Returns: WorkspaceStatusResult with project counts, loaded projects,
-        skipped projects, failure details, selected representative files, loaded
-        config keys, and representative files held open for vtsls.
-    """
-    return WorkspaceStatusResult.model_validate(server_state.workspace_status_payload())
-
-
-@mcp.tool()
 async def restart_server(ctx: Context | None = None) -> str:
     """Restart TypeScript language server.
 
     Use this after making changes to tsconfig.json or when the server
-    seems to be in a bad state. This also schedules discovered workspace
-    projects to reload in the background for monorepo semantic navigation.
+    seems to be in a bad state.
 
     Returns: Status message
     """
     client = server_state.vtsls
     if not client:
         return "Error: TypeScript server not running"
-
-    await server_state.cancel_workspace_preload()
 
     # Clear all cached state
     current_diagnostics.clear()
@@ -352,9 +257,5 @@ async def restart_server(ctx: Context | None = None) -> str:
     await client.restart()
     daemon = get_daemon()
     await daemon.restart()
-    await server_state.schedule_workspace_preload(client, reason="restart")
 
-    return (
-        "TypeScript server and daemon restarted; workspace preload is running "
-        "in the background."
-    )
+    return "TypeScript server and daemon restarted"
