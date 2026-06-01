@@ -204,6 +204,25 @@ def test_representative_source_uses_tsconfig_include_without_src(tmp_path: Path)
     )
 
 
+def test_representative_source_ignores_empty_tsconfig_globs(tmp_path: Path):
+    package_dir = tmp_path / "pkg"
+    (package_dir / "lib").mkdir(parents=True)
+    (package_dir / "lib" / "entry.ts").write_text(
+        "export const value = 1;\n",
+        encoding="utf-8",
+    )
+    tsconfig = package_dir / "tsconfig.json"
+    tsconfig.write_text(
+        '{"files": [""], "include": [""], "exclude": [""]}',
+        encoding="utf-8",
+    )
+
+    assert (
+        find_representative_source(package_dir, tsconfig_path=tsconfig)
+        == package_dir / "lib" / "entry.ts"
+    )
+
+
 def test_representative_source_respects_direct_tsconfig_exclude(tmp_path: Path):
     package_dir = tmp_path / "pkg"
     (package_dir / "lib").mkdir(parents=True)

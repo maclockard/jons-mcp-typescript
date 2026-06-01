@@ -391,7 +391,7 @@ async def _run_workspace_preload(
         if workspace_preload_state.generation == generation:
             workspace_preload_state.status = "failed"
             workspace_preload_state.error = str(exc)
-        logger.warning("Workspace project preload failed (%s): %s", reason, exc)
+        logger.exception("Workspace project preload failed (%s): %s", reason, exc)
     else:
         if workspace_preload_state.generation == generation:
             workspace_preload_state.status = "complete"

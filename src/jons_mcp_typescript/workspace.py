@@ -10,6 +10,7 @@ from typing import Any
 
 SOURCE_EXTENSIONS = {".ts", ".tsx", ".js", ".jsx"}
 DECLARATION_SUFFIXES = (".d.ts", ".d.tsx", ".d.mts", ".d.cts")
+GLOB_ERRORS = (IndexError, NotImplementedError, OSError, RuntimeError, ValueError)
 EXCLUDED_SOURCE_DIRS = {
     ".git",
     ".next",
@@ -126,7 +127,7 @@ def _first_tsconfig_source_file(
         file_candidates = [
             root / item
             for item in files
-            if isinstance(item, str)
+            if isinstance(item, str) and item
         ]
         candidate = _first_valid_source_path(file_candidates, root, excluded_roots)
         if candidate is not None:
@@ -134,23 +135,20 @@ def _first_tsconfig_source_file(
 
     include = config.get("include")
     include_globs = (
-        [item for item in include if isinstance(item, str)]
+        [item for item in include if isinstance(item, str) and item]
         if isinstance(include, list)
         else ["**/*"]
     )
     exclude = config.get("exclude")
     exclude_globs = (
-        [item for item in exclude if isinstance(item, str)]
+        [item for item in exclude if isinstance(item, str) and item]
         if isinstance(exclude, list)
         else []
     )
     excluded = excluded_roots | _expanded_excluded_paths(root, exclude_globs)
     include_candidates: list[Path] = []
     for pattern in include_globs:
-        try:
-            include_candidates.extend(root.glob(pattern))
-        except (NotImplementedError, OSError, RuntimeError, ValueError):
-            continue
+        include_candidates.extend(_safe_glob(root, pattern))
 
     return _first_valid_source_path(include_candidates, root, excluded)
 
@@ -227,11 +225,7 @@ def _valid_source_path(
 def _expanded_excluded_paths(root: Path, globs: list[str]) -> set[Path]:
     excluded: set[Path] = set()
     for pattern in globs:
-        try:
-            candidates = root.glob(pattern)
-        except (NotImplementedError, OSError, RuntimeError, ValueError):
-            continue
-        for candidate in candidates:
+        for candidate in _safe_glob(root, pattern):
             try:
                 resolved = candidate.resolve(strict=True)
                 resolved.relative_to(root)
@@ -239,6 +233,15 @@ def _expanded_excluded_paths(root: Path, globs: list[str]) -> set[Path]:
                 continue
             excluded.add(resolved)
     return excluded
+
+
+def _safe_glob(root: Path, pattern: str) -> list[Path]:
+    if not pattern:
+        return []
+    try:
+        return list(root.glob(pattern))
+    except GLOB_ERRORS:
+        return []
 
 
 def _read_tsconfig(tsconfig_path: Path) -> dict[str, Any]:
@@ -333,11 +336,7 @@ def _expand_workspace_globs(root: Path, globs: list[str]) -> set[Path]:
     for glob in globs:
         if not glob:
             continue
-        try:
-            candidates = root.glob(glob)
-        except (NotImplementedError, OSError, RuntimeError, ValueError):
-            continue
-        for candidate in candidates:
+        for candidate in _safe_glob(root, glob):
             try:
                 resolved = candidate.resolve(strict=True)
                 resolved.relative_to(root)
