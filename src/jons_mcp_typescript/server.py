@@ -69,6 +69,7 @@ pending_diagnostics_events: dict[str, asyncio.Event] = {}  # uri -> event for wa
 _project_root: Path | None = None
 loaded_project_configs: set[str] = set()
 project_file_configs: dict[str, str] = {}
+PROJECT_INFO_RETRY_DELAYS = (0.25, 0.75)
 
 
 def get_project_root() -> Path:
@@ -211,36 +212,39 @@ async def ensure_project_loaded(client: VtslsClient, file_path: str | Path) -> s
     if cached_config and cached_config in loaded_project_configs:
         return cached_config
 
-    try:
-        response = await client.request(
-            "workspace/executeCommand",
-            {
-                "command": "typescript.tsserverRequest",
-                "arguments": [
-                    "projectInfo",
-                    {"file": path_key, "needFileNameList": True},
-                ],
-            },
-        )
-    except Exception as exc:
-        raise ProjectLoadError(
-            f"Failed to load TypeScript project for {path_key}: {exc}"
-        ) from exc
+    last_error: ProjectLoadError | None = None
+    for attempt in range(len(PROJECT_INFO_RETRY_DELAYS) + 1):
+        try:
+            response = await client.request(
+                "workspace/executeCommand",
+                {
+                    "command": "typescript.tsserverRequest",
+                    "arguments": [
+                        "projectInfo",
+                        {"file": path_key, "needFileNameList": True},
+                    ],
+                },
+            )
+        except Exception as exc:
+            last_error = ProjectLoadError(
+                f"Failed to load TypeScript project for {path_key}: {exc}"
+            )
+        else:
+            try:
+                body = _project_info_body(response, path_key)
+                break
+            except ProjectLoadError as exc:
+                last_error = exc
+                if "language service disabled" in str(exc):
+                    raise
 
-    if not isinstance(response, dict) or response.get("success") is not True:
+        if attempt < len(PROJECT_INFO_RETRY_DELAYS):
+            await asyncio.sleep(PROJECT_INFO_RETRY_DELAYS[attempt])
+    else:
+        detail = str(last_error) if last_error else "unknown projectInfo failure"
         raise ProjectLoadError(
-            f"Failed to load TypeScript project for {path_key}: invalid projectInfo response"
-        )
-
-    body = response.get("body")
-    if not isinstance(body, dict):
-        raise ProjectLoadError(
-            f"Failed to load TypeScript project for {path_key}: missing projectInfo body"
-        )
-
-    if body.get("languageServiceDisabled"):
-        raise ProjectLoadError(
-            f"Failed to load TypeScript project for {path_key}: language service disabled"
+            f"{detail}; vtsls may still be loading this TypeScript project, "
+            "retry the tool shortly"
         )
 
     config_file = body.get("configFileName")
@@ -258,6 +262,27 @@ async def ensure_project_loaded(client: VtslsClient, file_path: str | Path) -> s
                 )
 
     return config_key
+
+
+def _project_info_body(response: Any, path_key: str) -> dict[str, Any]:
+    """Return a valid projectInfo body or raise ProjectLoadError."""
+    if not isinstance(response, dict) or response.get("success") is not True:
+        raise ProjectLoadError(
+            f"Failed to load TypeScript project for {path_key}: invalid projectInfo response"
+        )
+
+    body = response.get("body")
+    if not isinstance(body, dict):
+        raise ProjectLoadError(
+            f"Failed to load TypeScript project for {path_key}: missing projectInfo body"
+        )
+
+    if body.get("languageServiceDisabled"):
+        raise ProjectLoadError(
+            f"Failed to load TypeScript project for {path_key}: language service disabled"
+        )
+
+    return body
 
 
 def get_daemon() -> FormatterLinterDaemon:
@@ -542,6 +567,8 @@ tools such as `references`, `implementation`, and `preview_rename` are limited
 to the TypeScript project scope vtsls can see for the probe file. They may
 under-report sibling or downstream packages unless the repository has a root
 solution tsconfig or another setup that makes those files visible to vtsls.
+TypeScript project loading is lazy; if a first call for a file reports that the
+project cannot be loaded yet, retry the same tool shortly.
 
 Use `symbol_info` for quick hover-style signature/type text and docs at a
 position. Use `type_info_of_reference` when you need structured TypeScript

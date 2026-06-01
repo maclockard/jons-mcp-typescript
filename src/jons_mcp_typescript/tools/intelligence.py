@@ -99,6 +99,8 @@ async def preview_rename(
     Results come from the TypeScript project scope vtsls has loaded for the
     probe file. In monorepos without a root solution tsconfig, the preview may
     not include callers in sibling or downstream packages.
+    TypeScript project loading is lazy; if vtsls is still loading a newly
+    probed project, a transient project-loading error can usually be retried.
 
     Returns a normalized preview with:
     - edits: Flat list of file edits to apply

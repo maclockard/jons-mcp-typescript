@@ -132,6 +132,9 @@ async def definition(
 ) -> NavigationResult:
     """Jump to where a symbol is defined.
 
+    TypeScript project loading is lazy; if vtsls is still loading a newly
+    probed project, a transient project-loading error can usually be retried.
+
     Args:
         file_path: Path to the TypeScript/JavaScript file
         line: One-based line number, matching editor/Read output.
@@ -168,6 +171,9 @@ async def type_definition(
     ctx: Context | None = None,
 ) -> NavigationResult:
     """Jump to the type definition of a symbol.
+
+    TypeScript project loading is lazy; if vtsls is still loading a newly
+    probed project, a transient project-loading error can usually be retried.
 
     Args:
         file_path: Path to the TypeScript/JavaScript file
@@ -209,6 +215,8 @@ async def implementation(
     Results come from the TypeScript project scope vtsls has loaded for the
     probe file. In monorepos without a root solution tsconfig, this may not
     include implementations in sibling or downstream packages.
+    TypeScript project loading is lazy; if vtsls is still loading a newly
+    probed project, a transient project-loading error can usually be retried.
 
     Args:
         file_path: Path to the TypeScript/JavaScript file
@@ -249,6 +257,12 @@ async def references(
     ctx: Context | None = None,
 ) -> ReferencesResult:
     """Find all usages of a symbol.
+
+    Results come from the TypeScript project scope vtsls has loaded for the
+    probe file. In monorepos without a root solution tsconfig, this may not
+    include usages in sibling or downstream packages. TypeScript project loading
+    is lazy; if vtsls is still loading a newly probed project, a transient
+    project-loading error can usually be retried.
 
     Args:
         file_path: Path to the TypeScript/JavaScript file
@@ -402,6 +416,9 @@ async def symbol_info(
 ) -> SymbolInfoResult:
     """Get type signature and docs for any symbol.
 
+    TypeScript project loading is lazy; if vtsls is still loading a newly
+    probed project, a transient project-loading error can usually be retried.
+
     Args:
         file_path: Path to the TypeScript/JavaScript file
         line: One-based line number, matching editor/Read output.
@@ -454,6 +471,8 @@ async def type_info_of_reference(
     location, such as `user` in `user.name` or a standalone `user;`, not on the
     declaration name in `const user = ...`. Returned fields and methods are the
     members available on that reference at the probe location.
+    TypeScript project loading is lazy; if vtsls is still loading a newly
+    probed project, a transient project-loading error can usually be retried.
 
     Args:
         file_path: Path to the TypeScript/JavaScript file

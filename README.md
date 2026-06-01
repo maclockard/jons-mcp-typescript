@@ -255,6 +255,9 @@ for the probed file. A root solution `tsconfig.json` or editor-equivalent
 project setup can make more packages visible, but the server does not
 auto-index or preload every workspace package. Without that TypeScript project
 coverage, sibling or downstream packages may be omitted from semantic results.
+TypeScript project loading is lazy, so the first call against a newly probed
+package can occasionally report that the project is not ready; retrying the
+same tool shortly is usually enough once vtsls finishes loading that project.
 
 ### Position Inputs And Results
 

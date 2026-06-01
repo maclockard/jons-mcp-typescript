@@ -416,16 +416,68 @@ async def test_ensure_project_loaded_preserves_original_file_config(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_ensure_project_loaded_rejects_bad_project_info(tmp_path):
+async def test_ensure_project_loaded_retries_transient_project_info(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    source = tmp_path / "src" / "main.ts"
+    source.parent.mkdir()
+    source.write_text("export const value = 1;", encoding="utf-8")
+    config = tmp_path / "tsconfig.json"
+    config.write_text("{}", encoding="utf-8")
+    sleep_delays: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleep_delays.append(delay)
+
+    client = FakeProjectInfoClient(
+        [
+            {"success": False},
+            {
+                "success": True,
+                "body": {
+                    "configFileName": str(config),
+                    "languageServiceDisabled": False,
+                    "fileNames": [str(source)],
+                },
+            },
+        ]
+    )
+    monkeypatch.setattr(server.asyncio, "sleep", fake_sleep)
+
+    server.clear_project_load_cache()
+    try:
+        config_key = await server.ensure_project_loaded(
+            client, source  # type: ignore[arg-type]
+        )
+
+        assert config_key == str(config)
+        assert len(client.calls) == 2
+        assert sleep_delays == [server.PROJECT_INFO_RETRY_DELAYS[0]]
+    finally:
+        server.clear_project_load_cache()
+
+
+@pytest.mark.asyncio
+async def test_ensure_project_loaded_rejects_bad_project_info(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
     source = tmp_path / "src" / "main.ts"
     source.parent.mkdir()
     source.write_text("export const value = 1;", encoding="utf-8")
     client = FakeProjectInfoClient({"success": False})
+    sleep_delays: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleep_delays.append(delay)
+
+    monkeypatch.setattr(server.asyncio, "sleep", fake_sleep)
 
     server.clear_project_load_cache()
     try:
         with pytest.raises(ProjectLoadError, match="invalid projectInfo response"):
             await server.ensure_project_loaded(client, source)  # type: ignore[arg-type]
+        assert len(client.calls) == len(server.PROJECT_INFO_RETRY_DELAYS) + 1
+        assert sleep_delays == list(server.PROJECT_INFO_RETRY_DELAYS)
     finally:
         server.clear_project_load_cache()
 
