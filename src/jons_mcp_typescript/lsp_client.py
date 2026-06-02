@@ -14,6 +14,7 @@ from inspect import iscoroutinefunction
 from pathlib import Path
 from typing import Any
 
+from . import __version__
 from .constants import REQUEST_TIMEOUT
 from .exceptions import LSPRequestError, ProcessCrashError, VtslsNotFoundError
 
@@ -509,7 +510,7 @@ class VtslsClient:
             "initialize",
             {
                 "processId": os.getpid(),
-                "clientInfo": {"name": "typescript-mcp", "version": "0.1.0"},
+                "clientInfo": {"name": "typescript-mcp", "version": __version__},
                 "rootUri": self.project_root.absolute().as_uri(),
                 "rootPath": str(self.project_root.absolute()),
                 "workspaceFolders": [

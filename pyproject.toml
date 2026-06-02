@@ -1,21 +1,26 @@
 [project]
 name = "jons-mcp-typescript"
-version = "0.1.0"
-description = "MCP server providing TypeScript development capabilities through vtsls, Prettier, and ESLint"
+dynamic = ["version"]
+description = "Model Context Protocol (MCP) server for TypeScript tooling via vtsls, Prettier, and ESLint"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Jon Mease" }]
 keywords = ["mcp", "typescript", "vtsls", "lsp", "prettier", "eslint", "development"]
 classifiers = [
     "Development Status :: 3 - Alpha",
+    "Environment :: Console",
     "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
-    "Topic :: Software Development :: Code Generators",
+    "Topic :: Software Development :: Build Tools",
     "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: Software Development :: Quality Assurance",
 ]
 
 dependencies = [
@@ -31,23 +36,22 @@ test = [
     "pytest-mock>=3.10.0",
     "pytest-cov>=4.0.0",
 ]
-dev = [
-    "pytest>=7.0.0",
-    "pytest-asyncio>=0.21.0",
-    "pytest-timeout>=2.1.0",
-    "pytest-mock>=3.10.0",
-    "pytest-cov>=4.0.0",
-    "black>=23.0.0",
-    "ruff>=0.1.0",
-    "mypy>=1.0.0",
-]
 
 [project.scripts]
 jons-mcp-typescript = "jons_mcp_typescript:main"
 
+[project.urls]
+Homepage = "https://github.com/jonmmease/jons-mcp-typescript"
+Repository = "https://github.com/jonmmease/jons-mcp-typescript"
+Issues = "https://github.com/jonmmease/jons-mcp-typescript/issues"
+Changelog = "https://github.com/jonmmease/jons-mcp-typescript/releases"
+
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77.0", "setuptools-scm>=8", "wheel"]
 build-backend = "setuptools.build_meta"
+
+[tool.setuptools_scm]
+fallback_version = "0.0.0"
 
 [tool.setuptools]
 include-package-data = false
