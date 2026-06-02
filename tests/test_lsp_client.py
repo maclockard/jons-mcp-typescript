@@ -372,6 +372,54 @@ class TestVtslsClientTimeout:
                     assert 0 not in client.pending_requests
 
 
+class TestVtslsClientRestart:
+    """Test suite for vtsls restart cleanup behavior."""
+
+    @pytest.mark.asyncio
+    async def test_restart_terminates_old_process_before_starting_new_process(self):
+        """Test restart does not leave the previous vtsls process alive."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            project_root = Path(tmpdir)
+            (project_root / "package.json").write_text('{"name": "test"}')
+
+            with patch.object(VtslsClient, "_find_vtsls", return_value="vtsls"):
+                client = VtslsClient(project_root)
+                old_process = MagicMock()
+                old_process.poll.return_value = None
+                new_process = MagicMock()
+                new_process.poll.return_value = None
+                client.process = old_process
+                client._initialized = True
+
+                async def start_replacement() -> None:
+                    assert old_process.terminate.called
+                    client.process = new_process
+                    client._shutting_down = False
+
+                async def initialize_replacement() -> None:
+                    client._initialized = True
+
+                with (
+                    patch.object(
+                        client,
+                        "_start_process",
+                        side_effect=start_replacement,
+                    ),
+                    patch.object(
+                        client,
+                        "_initialize",
+                        side_effect=initialize_replacement,
+                    ),
+                ):
+                    restarted_process = await client.restart()
+
+                assert restarted_process is new_process
+                old_process.terminate.assert_called_once()
+                old_process.wait.assert_called_once_with(timeout=5)
+                assert client.is_initialized()
+                await client._stop_watchdog_task()
+
+
 class TestVtslsClientWorkspaceConfiguration:
     """Test suite for workspace configuration handling."""
 
