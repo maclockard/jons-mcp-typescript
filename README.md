@@ -1,12 +1,12 @@
 # jons-mcp-typescript
 
-Model Context Protocol (MCP) server for TypeScript tooling via vtsls, Prettier, and ESLint.
+Model Context Protocol (MCP) server for TypeScript tooling via vtsls, Prettier, ESLint, and oxlint.
 
 ## Features
 
 - **TypeScript Language Server Integration** - Full LSP support via vtsls for code navigation, symbol information, and type checking
 - **Prettier Formatting** - Code formatting with automatic config resolution
-- **ESLint Linting** - Code linting with auto-fix support
+- **Configured Linting** - ESLint or oxlint linting with auto-fix support
 - **Unified Operations** - Combined check and fix tools for efficient workflows
 
 ## Installation
@@ -27,7 +27,7 @@ uvx --from git+https://github.com/jonmmease/jons-mcp-typescript.git \
 ### Prerequisites
 
 1. **Python 3.10+** with `uv`
-2. **Node.js 18.18+**, Node.js 20.9+, or a newer supported Node.js release
+2. **Node.js 18.18+**, Node.js 20.9+, or a newer supported Node.js release. If your target project uses oxlint, use a Node.js version supported by that project-local oxlint release.
 3. **vtsls** - TypeScript language server, installed globally or in the TypeScript project:
    ```bash
    # Global install
@@ -37,13 +37,15 @@ uvx --from git+https://github.com/jonmmease/jons-mcp-typescript.git \
    cd /path/to/typescript/project
    npm install -D @vtsls/language-server
    ```
-4. **Project-local Prettier and ESLint** in the TypeScript project you run the server against:
+4. **Project-local Prettier and configured linter dependencies** in the TypeScript project you run the server against:
    ```bash
    cd /path/to/typescript/project
    npm install -D prettier eslint
+   # Or, for oxlint-only projects:
+   npm install -D prettier oxlint
    ```
 
-The Python package includes the small Node daemon source. The daemon intentionally uses Prettier and ESLint from your target project's `node_modules` so formatting and linting match that project.
+The Python package includes the small Node daemon source. The daemon intentionally uses Prettier, ESLint, and oxlint from your target project's `node_modules` so formatting and linting match that project.
 
 ## Usage
 
@@ -74,6 +76,7 @@ uv sync --group dev
 # Install TypeScript project dependencies used by the server
 cd /path/to/your/typescript/project
 npm install -D @vtsls/language-server prettier eslint
+# Or replace eslint with oxlint for oxlint-only projects
 
 # Run against current directory
 uv run jons-mcp-typescript
@@ -216,9 +219,9 @@ This tells `uv` to use the Python environment from `/path/to/jons-mcp-typescript
 |------|---------|
 | `format_code` | Format code using Prettier |
 | `check_formatting` | Check if code is formatted correctly |
-| `lint_code` | Lint code using ESLint |
+| `lint_code` | Lint code using the configured ESLint or oxlint runner |
 | `get_prettier_config` | Get resolved Prettier configuration |
-| `get_eslint_config` | Get resolved ESLint configuration |
+| `get_eslint_config` | Get selected linter config information; ESLint projects return resolved config, oxlint projects return config-file metadata |
 
 ### Unified Operations
 
@@ -238,9 +241,12 @@ This tells `uv` to use the Python environment from `/path/to/jons-mcp-typescript
 ### Recommended Workflow
 
 For most single-file quality checks, start with `check_all`. It runs TypeScript
-diagnostics, Prettier, and ESLint together and returns one combined summary.
-Use `fix_all` when you want automatic ESLint fixes followed by Prettier
-formatting, optionally writing the result back to disk.
+diagnostics, Prettier, and the configured lint runner together and returns one
+combined summary. The lint step uses ESLint when an ESLint config is nearest,
+uses oxlint when an oxlint config is nearest and no ESLint config applies, and
+skips cleanly when no linter config exists. Use `fix_all` when you want
+automatic linter fixes followed by Prettier formatting, optionally writing the
+result back to disk.
 
 `format_code`, `check_formatting`, and `lint_code` remain available as lower
 level tools when you need only one formatter or linter operation. For
@@ -298,7 +304,7 @@ result = await type_info_of_reference(
 ### Check Everything
 
 ```python
-# Run TypeScript, Prettier, and ESLint checks for one file
+# Run TypeScript, Prettier, and configured linter checks for one file
 result = await check_all(
     file_path="/project/src/app.ts"
 )
@@ -308,7 +314,7 @@ result = await check_all(
 ### Fix Everything
 
 ```python
-# Run ESLint fixes, then Prettier formatting
+# Run configured linter fixes, then Prettier formatting
 result = await fix_all(
     file_path="/project/src/app.ts",
     write=True,
@@ -360,7 +366,8 @@ result = await preview_rename(
 │       vtsls         │   │         Node.js Daemon              │
 │  (TypeScript LSP)   │   │  ┌─────────────────────────────┐    │
 │                     │   │  │   PrettierManager          │    │
-│                     │   │  │   ESLintManager            │    │
+│                     │   │  │   LinterManager            │    │
+│                     │   │  │   ESLint / oxlint          │    │
 │                     │   │  └─────────────────────────────┘    │
 └─────────────────────┘   └─────────────────────────────────────┘
 ```
@@ -377,7 +384,11 @@ result = await preview_rename(
 ### Config Resolution
 
 - **Prettier**: Resolves `.prettierrc`, `.prettierrc.json`, `.prettierrc.js`, etc.
-- **ESLint**: Resolves `eslint.config.js` (flat config) or `.eslintrc.*`
+- **Linting**: Walks from the file directory to the project root. At each
+  directory, ESLint configs (`eslint.config.*`, `.eslintrc*`, or
+  `package.json` `eslintConfig`) win over oxlint configs
+  (`.oxlintrc.json`, `.oxlintrc.jsonc`, or `oxlint.config.*`). If no lint
+  config exists, lint tools return a skipped result instead of failing.
 - **TypeScript**: Uses vtsls and the TypeScript project that vtsls associates
   with the probed file. In monorepos, cross-package semantic coverage depends
   on your `tsconfig.json`/project-reference setup rather than server-side
@@ -410,8 +421,9 @@ uv run pytest tests/test_utils.py -v
 
 Integration tests require:
 - Node.js 18.18+, Node.js 20.9+, or a newer supported Node.js release
+- Node.js 20.19+ for oxlint integration tests when using current oxlint releases
 - vtsls installed globally or in the temporary test project
-- Prettier and ESLint available to the temporary test project
+- Prettier plus ESLint or oxlint available to the temporary test project
 
 Tests will skip gracefully if dependencies are missing.
 

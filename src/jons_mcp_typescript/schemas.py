@@ -1,10 +1,11 @@
 """Public response schemas for MCP tools."""
 
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field
 
 T = TypeVar("T")
+LintRunner = Literal["eslint", "oxlint"] | None
 
 
 class PublicPosition(BaseModel):
@@ -106,6 +107,9 @@ class LintCodeResult(BaseModel):
     warnings: int = Field(..., ge=0)
     fixed: bool
     fixedCode: str | None = None
+    runner: LintRunner = None
+    skipped: bool = False
+    reason: str | None = None
 
 
 class PublicLocationItem(PublicLocation):
@@ -215,7 +219,7 @@ class PrettierCheck(BaseModel):
 
 
 class ESLintCheck(BaseModel):
-    """ESLint check result inside check_all."""
+    """Configured lint runner check result inside check_all."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -223,6 +227,9 @@ class ESLintCheck(BaseModel):
     errorCount: int = Field(..., ge=0)
     warningCount: int = Field(..., ge=0)
     issues: list[dict[str, Any]]
+    runner: LintRunner = None
+    skipped: bool = False
+    reason: str | None = None
 
 
 class TypeScriptCheck(BaseModel):
@@ -258,12 +265,15 @@ class BasicFixStatus(BaseModel):
 
 
 class ESLintFixStatus(BaseModel):
-    """ESLint fix step status inside fix_all."""
+    """Configured lint runner fix step status inside fix_all."""
 
     model_config = ConfigDict(extra="forbid")
 
     applied: bool
-    issuesFixed: int = Field(..., ge=0)
+    issuesFixed: int = Field(default=0, ge=0)
+    runner: LintRunner = None
+    skipped: bool = False
+    reason: str | None = None
 
 
 FixResult = BasicFixStatus | ESLintFixStatus

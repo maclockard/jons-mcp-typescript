@@ -51,6 +51,7 @@ def test_wheel_includes_daemon_sources_and_excludes_node_modules(tmp_path):
     assert "jons_mcp_typescript/daemon/index.js" in names
     assert "jons_mcp_typescript/daemon/prettier-manager.js" in names
     assert "jons_mcp_typescript/daemon/eslint-manager.js" in names
+    assert "jons_mcp_typescript/daemon/linter-manager.js" in names
     assert "jons_mcp_typescript/daemon/package.json" in names
     assert not any("node_modules" in name for name in names)
     assert any(name.endswith(".dist-info/licenses/LICENSE") for name in names)
@@ -61,7 +62,7 @@ def test_wheel_includes_daemon_sources_and_excludes_node_modules(tmp_path):
     assert version_line.removeprefix("Version: ").strip()
     assert (
         parsed_metadata["Summary"]
-        == "Model Context Protocol (MCP) server for TypeScript tooling via vtsls, Prettier, and ESLint"
+        == "Model Context Protocol (MCP) server for TypeScript tooling via vtsls, Prettier, ESLint, and oxlint"
     )
     assert parsed_metadata["License-Expression"] == "MIT"
     assert parsed_metadata.get_all("License-File") == ["LICENSE"]

@@ -21,8 +21,9 @@ async def format_code(
 ) -> FormatCodeResult:
     """Lower-level Prettier formatting only.
 
-    Prefer fix_all for the normal agent workflow because it runs ESLint fixes
-    before Prettier. Use this when you specifically need only Prettier output.
+    Prefer fix_all for the normal agent workflow because it runs configured
+    linter fixes before Prettier. Use this when you specifically need only
+    Prettier output.
 
     Args:
         file_path: Path to the file (used for config resolution)
@@ -78,8 +79,8 @@ async def check_formatting(
     """Lower-level Prettier formatting check only.
 
     Prefer check_all for the normal agent workflow because it combines
-    TypeScript diagnostics, Prettier, and ESLint. Use this when you specifically
-    need only the Prettier formatting status.
+    TypeScript diagnostics, Prettier, and the configured lint runner. Use this
+    when you specifically need only the Prettier formatting status.
 
     Args:
         file_path: Path to the file

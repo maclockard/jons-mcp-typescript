@@ -165,6 +165,7 @@ async def test_lint_code_reads_file_and_counts_string_severities(
             {"severity": "error", "message": "bad"},
             {"severity": "warning", "message": "heads up"},
         ],
+        "runner": "oxlint",
         "fixed": True,
         "fixedContent": "const used = 1;\n",
     }
@@ -176,6 +177,8 @@ async def test_lint_code_reads_file_and_counts_string_severities(
     assert result.warnings == 1
     assert result.fixed is True
     assert result.fixedCode == "const used = 1;\n"
+    assert result.runner == "oxlint"
+    assert result.skipped is False
     assert daemon.calls == [("lint", (str(source.resolve()), "const unused = 1;\n", True))]
 
 
@@ -197,12 +200,54 @@ async def test_lint_code_uses_daemon_counts_when_present(daemon: RecordingDaemon
 
 
 @pytest.mark.asyncio
+async def test_lint_code_returns_skipped_no_config_result(daemon: RecordingDaemon):
+    daemon.lint_result = {
+        "runner": None,
+        "skipped": True,
+        "reason": "no ESLint or oxlint config found",
+        "messages": [],
+        "errorCount": 0,
+        "warningCount": 0,
+        "fixed": False,
+        "fixedContent": None,
+    }
+
+    result = await linting.lint_code("src/main.ts", code="const value = 1;")
+
+    assert result.model_dump(exclude_none=True) == {
+        "issues": [],
+        "totalIssues": 0,
+        "errors": 0,
+        "warnings": 0,
+        "fixed": False,
+        "skipped": True,
+        "reason": "no ESLint or oxlint config found",
+    }
+    assert result.runner is None
+
+
+@pytest.mark.asyncio
 async def test_get_eslint_config_returns_dict_only(daemon: RecordingDaemon):
     daemon.eslint_config_result = {"config": ["not", "a", "dict"]}
 
     result = await linting.get_eslint_config("src/main.ts")
 
     assert result == {}
+
+
+@pytest.mark.asyncio
+async def test_get_eslint_config_returns_oxlint_metadata(daemon: RecordingDaemon):
+    daemon.eslint_config_result = {
+        "runner": "oxlint",
+        "configFile": "/project/oxlint.config.mjs",
+        "configFileUri": "file:///project/oxlint.config.mjs",
+        "configFormat": "mjs",
+        "note": "oxlint metadata",
+    }
+
+    result = await linting.get_eslint_config("src/main.ts")
+
+    assert result == daemon.eslint_config_result
 
 
 @pytest.mark.parametrize(

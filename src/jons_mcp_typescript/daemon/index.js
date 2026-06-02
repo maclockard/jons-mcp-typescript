@@ -1,6 +1,6 @@
 import readline from 'readline';
 import { PrettierManager as PrettierManagerImpl } from './prettier-manager.js';
-import { ESLintManager } from './eslint-manager.js';
+import { LinterManager } from './linter-manager.js';
 
 // Error codes mapping
 const ERROR_CODES = {
@@ -17,7 +17,7 @@ const RETRYABLE_ERRORS = new Set(['InternalError', 'Timeout']);
 
 // Manager instances (initialized on first use)
 let prettierManager = null;
-let eslintManager = null;
+let linterManager = null;
 
 /**
  * Get or initialize Prettier manager for a project
@@ -30,13 +30,13 @@ function getPrettierManager(projectRoot) {
 }
 
 /**
- * Get or initialize ESLint manager for a project
+ * Get or initialize linter manager for a project
  */
-function getESLintManager(projectRoot) {
-  if (!eslintManager) {
-    eslintManager = new ESLintManager(projectRoot);
+function getLinterManager(projectRoot) {
+  if (!linterManager) {
+    linterManager = new LinterManager(projectRoot);
   }
-  return eslintManager;
+  return linterManager;
 }
 
 /**
@@ -134,7 +134,7 @@ async function handleRequest(request) {
         if (!projectRoot || !filepath || content === undefined || content === null) {
           return formatError(id, 'InternalError', 'Missing required params: projectRoot, filepath, content');
         }
-        const manager = getESLintManager(projectRoot);
+        const manager = getLinterManager(projectRoot);
         result = await manager.lint(filepath, content, fix);
         return { id, result };
       }
@@ -147,7 +147,7 @@ async function handleRequest(request) {
           if (!projectRoot || !filepath) {
             return formatError(id, 'InternalError', 'Missing required params: projectRoot, filepath');
           }
-          const manager = getESLintManager(projectRoot);
+          const manager = getLinterManager(projectRoot);
           result = await manager.getConfig(filepath);
         } else {
           return formatError(id, 'InternalError', `Unknown tool: ${tool}`);
