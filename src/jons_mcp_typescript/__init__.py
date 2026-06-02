@@ -1,4 +1,4 @@
-"""MCP server for TypeScript development via vtsls, Prettier, and ESLint."""
+"""MCP server for TypeScript development via vtsls, Prettier, ESLint, and oxlint."""
 
 from importlib.metadata import PackageNotFoundError, version
 

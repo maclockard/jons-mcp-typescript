@@ -1,13 +1,13 @@
 [project]
 name = "jons-mcp-typescript"
 dynamic = ["version"]
-description = "Model Context Protocol (MCP) server for TypeScript tooling via vtsls, Prettier, and ESLint"
+description = "Model Context Protocol (MCP) server for TypeScript tooling via vtsls, Prettier, ESLint, and oxlint"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Jon Mease" }]
-keywords = ["mcp", "typescript", "vtsls", "lsp", "prettier", "eslint", "development"]
+keywords = ["mcp", "typescript", "vtsls", "lsp", "prettier", "eslint", "oxlint", "development"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",

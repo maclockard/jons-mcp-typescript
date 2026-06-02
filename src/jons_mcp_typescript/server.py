@@ -550,15 +550,18 @@ async def lifespan(mcp: FastMCP) -> AsyncIterator[None]:
 
 # Server instructions for MCP clients
 SERVER_INSTRUCTIONS = """
-MCP server providing TypeScript development capabilities via vtsls, Prettier, and ESLint.
+MCP server providing TypeScript development capabilities via vtsls, Prettier, ESLint, and oxlint.
 
 ## Recommended Workflow
 Use `check_all` as the default single-file quality check: it combines
-TypeScript diagnostics, Prettier, and ESLint into one response. Use `fix_all`
-for automatic ESLint fixes followed by Prettier formatting. Reach for
-`format_code`, `check_formatting`, or `lint_code` only when a single formatter
-or linter operation is specifically needed. Use `diagnostics` when you only need
-fresh TypeScript diagnostics for one file.
+TypeScript diagnostics, Prettier, and the configured lint runner into one
+response. The lint step uses ESLint when an ESLint config is nearest, uses
+oxlint when an oxlint config is nearest and no ESLint config applies, and skips
+cleanly when no linter config exists. Use `fix_all` for automatic linter fixes
+followed by Prettier formatting. Reach for `format_code`, `check_formatting`,
+or `lint_code` only when a single formatter or linter operation is specifically
+needed. Use `diagnostics` when you only need fresh TypeScript diagnostics for
+one file.
 
 `preview_rename` returns `edits`, a flat list of file URI, one-based replacement
 range, and `newText` values, plus `totalEdits`. It does not write files, so it
@@ -623,7 +626,7 @@ def run_server() -> None:
 
     # Parse command-line arguments
     parser = argparse.ArgumentParser(
-        description="MCP server for TypeScript development via vtsls, Prettier, and ESLint"
+        description="MCP server for TypeScript development via vtsls, Prettier, ESLint, and oxlint"
     )
     parser.add_argument(
         "project_path",

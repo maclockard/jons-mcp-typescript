@@ -34,12 +34,14 @@ async def check_all(
 ) -> CheckAllResult:
     """Run the preferred combined quality check on a file.
 
-    Checks code formatting, linting, and types in parallel and aggregates results.
+    Checks code formatting, configured linting, and types in parallel and
+    aggregates results. Linting automatically uses ESLint or oxlint based on
+    the nearest config file. If neither config exists, linting is skipped.
 
     Args:
         file_path: Path to the file
         include_prettier: Check formatting with Prettier
-        include_eslint: Check linting with ESLint
+        include_eslint: Check linting with the configured ESLint or oxlint runner
         include_typescript: Check types with TypeScript
 
     Returns:
@@ -122,11 +124,15 @@ async def check_all(
                 warning_count = int(result.get("warningCount", 0))
                 if error_count == 0 and warning_count == 0:
                     error_count, warning_count = count_eslint_messages(messages)
+                skipped = bool(result.get("skipped", False))
                 checks["eslint"] = {
-                    "passed": error_count == 0,
+                    "passed": skipped or error_count == 0,
                     "errorCount": error_count,
                     "warningCount": warning_count,
                     "issues": messages,
+                    "runner": result.get("runner"),
+                    "skipped": skipped,
+                    "reason": result.get("reason"),
                 }
 
     # Calculate overall result
@@ -135,10 +141,13 @@ async def check_all(
     # Generate summary
     summary_parts = []
     for name, check in checks.items():
-        if check.get("passed"):
-            summary_parts.append(f"{name}: passed")
+        label = check.get("runner") if name == "eslint" and check.get("runner") else name
+        if check.get("skipped"):
+            summary_parts.append(f"{label}: skipped")
+        elif check.get("passed"):
+            summary_parts.append(f"{label}: passed")
         else:
-            summary_parts.append(f"{name}: failed")
+            summary_parts.append(f"{label}: failed")
     summary = "; ".join(summary_parts)
 
     return CheckAllResult.model_validate(
@@ -160,14 +169,16 @@ async def fix_all(
 ) -> FixAllResult:
     """Run the preferred automatic fix workflow on a file.
 
-    Applies ESLint fixes first, then Prettier formatting. Both are applied
-    in sequence to the code. Optionally writes the fixed code back to the file.
+    Applies configured lint fixes first, then Prettier formatting. The lint
+    step automatically uses ESLint or oxlint based on the nearest config file,
+    and skips cleanly when neither config exists. Optionally writes the fixed
+    code back to the file.
 
     Args:
         file_path: Path to the file
         write: If True, write changes back to the file
         include_prettier: Apply Prettier formatting
-        include_eslint: Apply ESLint fixes
+        include_eslint: Apply configured ESLint or oxlint fixes
 
     Returns:
         FixAllResult with:
@@ -186,13 +197,22 @@ async def fix_all(
     fixes: dict[str, Any] = {}
     total_changes = 0
 
-    # Run ESLint fix first (often adds imports, fixes logic, etc.)
+    # Run linter fix first (often adds imports, fixes logic, etc.)
     if include_eslint:
         result = await daemon.lint(str(project_file.path), current_code, fix=True)
         fixed_content = result.get("fixedContent")
         messages = result.get("messages", [])
+        skipped = bool(result.get("skipped", False))
 
-        if fixed_content and fixed_content != current_code:
+        if skipped:
+            fixes["eslint"] = {
+                "applied": False,
+                "issuesFixed": 0,
+                "runner": result.get("runner"),
+                "skipped": True,
+                "reason": result.get("reason"),
+            }
+        elif fixed_content and fixed_content != current_code:
             current_code = fixed_content
             error_count = int(result.get("errorCount", 0))
             warning_count = int(result.get("warningCount", 0))
@@ -202,9 +222,14 @@ async def fix_all(
             fixes["eslint"] = {
                 "applied": True,
                 "issuesFixed": len(messages),
+                "runner": result.get("runner"),
             }
         else:
-            fixes["eslint"] = {"applied": False}
+            fixes["eslint"] = {
+                "applied": False,
+                "issuesFixed": 0,
+                "runner": result.get("runner"),
+            }
 
     # Run Prettier on potentially ESLint-fixed code
     if include_prettier:

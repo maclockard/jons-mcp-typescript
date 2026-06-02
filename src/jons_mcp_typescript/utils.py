@@ -185,7 +185,7 @@ def diagnostic_sort_key(item: dict[str, Any]) -> tuple[int, str, int, int]:
 
 
 def count_eslint_messages(messages: list[dict[str, Any]]) -> tuple[int, int]:
-    """Return (errors, warnings) for normalized ESLint messages."""
+    """Return (errors, warnings) for normalized lint messages."""
     error_count = 0
     warning_count = 0
     for message in messages:

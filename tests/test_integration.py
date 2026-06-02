@@ -1,13 +1,13 @@
 """Integration tests for the TypeScript MCP server.
 
 These tests exercise the full workflow with real TypeScript projects,
-including vtsls, Prettier, and ESLint integration.
+including vtsls, Prettier, ESLint, and oxlint integration.
 
 Tests require:
 - Node.js installed
 - vtsls installed (npm install -g @vtsls/language-server)
 - Prettier installed in the target project
-- ESLint installed in the target project
+- ESLint or oxlint installed in the target project
 
 Tests are marked with appropriate skip conditions if dependencies are missing.
 """
@@ -115,10 +115,17 @@ def is_eslint_available() -> bool:
     return (daemon_dir / "node_modules" / "eslint").exists()
 
 
+def is_oxlint_available() -> bool:
+    """Check if oxlint is available in daemon node_modules."""
+    daemon_dir = Path(__file__).parent.parent / "src" / "jons_mcp_typescript" / "daemon"
+    return (daemon_dir / "node_modules" / "oxlint").exists()
+
+
 NODE_AVAILABLE = is_node_available()
 VTSLS_AVAILABLE = is_vtsls_available()
 PRETTIER_AVAILABLE = is_prettier_available()
 ESLINT_AVAILABLE = is_eslint_available()
+OXLINT_AVAILABLE = is_oxlint_available()
 
 
 DAEMON_DIR = Path(__file__).parent.parent / "src" / "jons_mcp_typescript" / "daemon"
@@ -476,6 +483,40 @@ greet("World");
 
 
 @pytest.fixture
+def project_with_oxlint_config() -> Generator[Path, None, None]:
+    """Create a TypeScript project with oxlint configuration."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        project_root = Path(tmpdir)
+
+        package_json = {
+            "name": "test-oxlint-project",
+            "version": "1.0.0",
+            "type": "module",
+        }
+        (project_root / "package.json").write_text(json.dumps(package_json, indent=2))
+
+        oxlint_config = """export default {
+    rules: {
+        "no-var": "error",
+        "no-debugger": "error",
+    },
+};
+"""
+        (project_root / "oxlint.config.mjs").write_text(oxlint_config)
+
+        src_dir = project_root / "src"
+        src_dir.mkdir()
+        index_ts = """var value = 1;
+debugger;
+console.log(value);
+"""
+        (src_dir / "index.ts").write_text(index_ts)
+        link_project_node_modules(project_root)
+
+        yield project_root
+
+
+@pytest.fixture
 def project_with_full_config() -> Generator[Path, None, None]:
     """Create a TypeScript project with both Prettier and ESLint config.
 
@@ -809,6 +850,91 @@ console.log("hello");
             assert "messages" in result
             # fixedContent may be present if there were fixable issues
             # (no-unused-vars and no-console are typically not auto-fixable)
+
+        finally:
+            await daemon.shutdown()
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(not OXLINT_AVAILABLE, reason="oxlint not installed in daemon")
+    async def test_daemon_lint_code_with_oxlint(
+        self, project_with_oxlint_config: Path
+    ):
+        """Test linting code with oxlint via daemon."""
+        daemon = FormatterLinterDaemon.create(project_with_oxlint_config)
+
+        try:
+            await daemon.start()
+
+            file_path = str(project_with_oxlint_config / "src" / "index.ts")
+            code = """var value = 1;
+debugger;
+console.log(value);
+"""
+
+            result = await daemon.lint(file_path, code, fix=False)
+
+            assert result["runner"] == "oxlint"
+            assert result["skipped"] is False
+            assert result["errorCount"] >= 2
+            assert {message["ruleId"] for message in result["messages"]} >= {
+                "eslint(no-var)",
+                "eslint(no-debugger)",
+            }
+
+        finally:
+            await daemon.shutdown()
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(not OXLINT_AVAILABLE, reason="oxlint not installed in daemon")
+    async def test_daemon_oxlint_fix_does_not_mutate_source_file(
+        self, project_with_oxlint_config: Path
+    ):
+        """Test oxlint fix mode uses a temporary mirror."""
+        daemon = FormatterLinterDaemon.create(project_with_oxlint_config)
+
+        try:
+            await daemon.start()
+
+            source = project_with_oxlint_config / "src" / "index.ts"
+            file_path = str(source)
+            original = source.read_text(encoding="utf-8")
+
+            result = await daemon.lint(file_path, original, fix=True)
+
+            assert result["runner"] == "oxlint"
+            assert result["fixed"] is True
+            assert result["fixedContent"] is not None
+            assert "var value" not in result["fixedContent"]
+            assert source.read_text(encoding="utf-8") == original
+
+        finally:
+            await daemon.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_daemon_lint_skips_when_no_linter_config(self, simple_ts_project: Path):
+        """Test missing ESLint and oxlint config returns a skipped lint result."""
+        daemon = FormatterLinterDaemon.create(simple_ts_project)
+
+        try:
+            await daemon.start()
+
+            file_path = str(simple_ts_project / "src" / "index.ts")
+            code = (simple_ts_project / "src" / "index.ts").read_text()
+
+            result = await daemon.lint(file_path, code, fix=False)
+
+            assert result == {
+                "runner": None,
+                "skipped": True,
+                "reason": "no ESLint or oxlint config found",
+                "messages": [],
+                "issues": [],
+                "errorCount": 0,
+                "warningCount": 0,
+                "fixed": False,
+                "fixedCode": None,
+                "fixedContent": None,
+            }
 
         finally:
             await daemon.shutdown()

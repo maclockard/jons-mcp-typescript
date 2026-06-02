@@ -25,8 +25,8 @@ Formatting:
     - get_prettier_config: Get resolved Prettier configuration
 
 Linting:
-    - lint_code: Lint code using ESLint
-    - get_eslint_config: Get resolved ESLint configuration
+    - lint_code: Lint code using configured ESLint or oxlint
+    - get_eslint_config: Get selected linter config information
 
 Unified:
     - check_all: Run all checks on a file

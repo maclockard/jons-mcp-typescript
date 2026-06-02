@@ -94,6 +94,60 @@ async def test_check_all_eslint_only_counts_string_severities(
 
 
 @pytest.mark.asyncio
+async def test_check_all_skips_missing_linter_config(
+    tool_project: Path, daemon: UnifiedDaemon
+):
+    daemon.lint_result = {
+        "runner": None,
+        "skipped": True,
+        "reason": "no ESLint or oxlint config found",
+        "messages": [],
+        "errorCount": 0,
+        "warningCount": 0,
+    }
+
+    result = await unified.check_all(
+        "src/main.ts",
+        include_prettier=False,
+        include_typescript=False,
+    )
+
+    result_dict = result.model_dump(exclude_none=True)
+    assert result_dict["checks"]["eslint"] == {
+        "passed": True,
+        "errorCount": 0,
+        "warningCount": 0,
+        "issues": [],
+        "skipped": True,
+        "reason": "no ESLint or oxlint config found",
+    }
+    assert result_dict["overallPassed"] is True
+    assert result_dict["summary"] == "eslint: skipped"
+
+
+@pytest.mark.asyncio
+async def test_check_all_reports_oxlint_runner(
+    tool_project: Path, daemon: UnifiedDaemon
+):
+    daemon.lint_result = {
+        "runner": "oxlint",
+        "messages": [{"severity": "error", "message": "bad", "ruleId": "eslint(no-var)"}],
+    }
+
+    result = await unified.check_all(
+        "src/main.ts",
+        include_prettier=False,
+        include_typescript=False,
+    )
+
+    result_dict = result.model_dump(exclude_none=True)
+    assert result_dict["checks"]["eslint"]["runner"] == "oxlint"
+    assert result_dict["checks"]["eslint"]["errorCount"] == 1
+    assert result_dict["overallPassed"] is False
+    assert result_dict["summary"] == "oxlint: failed"
+
+
+@pytest.mark.asyncio
 async def test_check_all_normalizes_daemon_exceptions(
     tool_project: Path, daemon: UnifiedDaemon
 ):
@@ -208,6 +262,35 @@ async def test_fix_all_runs_eslint_then_prettier_without_writing(
     assert source.read_text(encoding="utf-8") == "const value=1;\n"
     assert [call[0] for call in daemon.calls] == ["lint", "format"]
     assert daemon.calls[1][2] == "const value = 1;\n"
+
+
+@pytest.mark.asyncio
+async def test_fix_all_skips_missing_linter_config(
+    tool_project: Path,
+    daemon: UnifiedDaemon,
+):
+    source = tool_project / "src" / "main.ts"
+    source.write_text("const value=1;\n", encoding="utf-8")
+    daemon.lint_result = {
+        "runner": None,
+        "skipped": True,
+        "reason": "no ESLint or oxlint config found",
+        "messages": [],
+    }
+    daemon.format_result = {"formatted": "const value = 1;\n"}
+
+    result = await unified.fix_all("src/main.ts", write=False)
+
+    result_dict = result.model_dump(exclude_none=True)
+    assert result_dict["fixes"]["eslint"] == {
+        "applied": False,
+        "issuesFixed": 0,
+        "skipped": True,
+        "reason": "no ESLint or oxlint config found",
+    }
+    assert result_dict["finalCode"] == "const value = 1;\n"
+    assert result_dict["written"] is False
+    assert [call[0] for call in daemon.calls] == ["lint", "format"]
 
 
 @pytest.mark.asyncio

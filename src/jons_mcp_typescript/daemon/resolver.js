@@ -1,4 +1,5 @@
 import { createRequire } from 'module';
+import fs from 'fs';
 import path from 'path';
 
 class DependencyMissingError extends Error {
@@ -42,4 +43,37 @@ function resolvePackage(packageName, projectRoot) {
   }
 }
 
-export { DependencyMissingError, resolvePackage };
+/**
+ * Resolve a package binary from the user's project context.
+ *
+ * @param {string} packageName - The package that provides the binary
+ * @param {string} projectRoot - The root directory of the user's project
+ * @param {string} [binName=packageName] - The binary name to resolve
+ * @returns {string} Absolute path to the package binary
+ */
+function resolvePackageBin(packageName, projectRoot, binName = packageName) {
+  try {
+    const req = createRequire(path.join(projectRoot, 'package.json'));
+    const packageJsonPath = req.resolve(`${packageName}/package.json`);
+    const packageDir = path.dirname(packageJsonPath);
+    const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
+    const bin = typeof packageJson.bin === 'string'
+      ? packageJson.bin
+      : packageJson.bin?.[binName] || packageJson.bin?.[packageName];
+
+    if (!bin) {
+      throw new Error(`Package "${packageName}" does not expose binary "${binName}"`);
+    }
+
+    const resolved = path.resolve(packageDir, bin);
+    console.error(`[daemon] Using ${binName} from project node_modules`);
+    return resolved;
+  } catch (e) {
+    if (e instanceof DependencyMissingError) {
+      throw e;
+    }
+    throw new DependencyMissingError(packageName, projectRoot, e);
+  }
+}
+
+export { DependencyMissingError, resolvePackage, resolvePackageBin };

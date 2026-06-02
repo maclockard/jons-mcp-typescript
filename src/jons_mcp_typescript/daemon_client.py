@@ -18,8 +18,8 @@ class FormatterLinterDaemon:
     """Client for communicating with the FormatterLinter daemon process.
 
     The daemon provides formatting and linting services via a JSON Lines protocol
-    over stdin/stdout. It manages Prettier and ESLint configurations and provides
-    a simple request/response interface.
+    over stdin/stdout. It manages Prettier plus configured ESLint or oxlint
+    linting and provides a simple request/response interface.
     """
 
     def __init__(self, daemon_script: Path, project_root: Path):
@@ -328,7 +328,7 @@ class FormatterLinterDaemon:
         content: str,
         fix: bool = False
     ) -> dict[str, Any]:
-        """Lint code using ESLint.
+        """Lint code using the configured ESLint or oxlint runner.
 
         Args:
             filepath: Path to the file (for config resolution).
@@ -337,6 +337,9 @@ class FormatterLinterDaemon:
 
         Returns:
             Dictionary with keys:
+                - runner: "eslint", "oxlint", or None when skipped
+                - skipped: Whether no lint config was found
+                - reason: Skip reason when skipped
                 - messages: List of lint messages (list)
                 - fixedContent: Fixed content if fix=True (str or None)
                 - configPath: Path to config used (str or None)
@@ -382,7 +385,7 @@ class FormatterLinterDaemon:
         )
 
     async def get_eslint_config(self, filepath: str) -> dict[str, Any]:
-        """Get ESLint configuration for a file.
+        """Get selected lint-runner configuration information for a file.
 
         Args:
             filepath: Path to the file.
@@ -390,7 +393,7 @@ class FormatterLinterDaemon:
         Returns:
             Dictionary with keys:
                 - config: The resolved ESLint config (dict or None)
-                - configPath: Path to config file (str or None)
+                - runner/config metadata for oxlint or skipped linting
 
         Raises:
             DaemonError: If config resolution fails.
