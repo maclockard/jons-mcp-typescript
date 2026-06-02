@@ -139,5 +139,6 @@ jobs:
       - name: Upload wheel asset
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$RELEASE_TAG" dist/*.whl --clobber
+        run: gh release upload "$RELEASE_TAG" dist/*.whl --clobber --repo "$GH_REPO"
