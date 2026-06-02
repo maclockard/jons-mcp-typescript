@@ -1,6 +1,6 @@
 # jons-mcp-typescript
 
-MCP server providing TypeScript development capabilities via vtsls, Prettier, and ESLint.
+Model Context Protocol (MCP) server for TypeScript tooling via vtsls, Prettier, and ESLint.
 
 ## Features
 
@@ -11,7 +11,13 @@ MCP server providing TypeScript development capabilities via vtsls, Prettier, an
 
 ## Installation
 
-This project is not published to PyPI yet. Install or run it from GitHub:
+Install or run from PyPI:
+
+```bash
+uvx jons-mcp-typescript /path/to/typescript/project
+```
+
+To run the latest source from GitHub instead of the published package:
 
 ```bash
 uvx --from git+https://github.com/jonmmease/jons-mcp-typescript.git \
@@ -44,13 +50,15 @@ The Python package includes the small Node daemon source. The daemon intentional
 ### Running the Server
 
 ```bash
-# Run from GitHub against the current directory
+# Run from PyPI against the current directory
+uvx jons-mcp-typescript .
+
+# Run from PyPI against a specific project root
+uvx jons-mcp-typescript /path/to/typescript/project
+
+# Run unreleased source from GitHub
 uvx --from git+https://github.com/jonmmease/jons-mcp-typescript.git \
   jons-mcp-typescript .
-
-# Run from GitHub against a specific project root
-uvx --from git+https://github.com/jonmmease/jons-mcp-typescript.git \
-  jons-mcp-typescript /path/to/typescript/project
 ```
 
 ### Local Development (Running from Source)
@@ -61,7 +69,7 @@ To run the server locally during development:
 # Clone and setup
 git clone https://github.com/jonmmease/jons-mcp-typescript.git
 cd jons-mcp-typescript
-uv sync --dev
+uv sync --group dev
 
 # Install TypeScript project dependencies used by the server
 cd /path/to/your/typescript/project
@@ -87,8 +95,7 @@ From the TypeScript project root, add the server to Claude Code:
 ```bash
 cd /path/to/typescript/project
 claude mcp add typescript --scope local -- \
-  uvx --from git+https://github.com/jonmmease/jons-mcp-typescript.git \
-  jons-mcp-typescript .
+  uvx jons-mcp-typescript .
 ```
 
 Use `--scope project` instead of `--scope local` if you want Claude Code to write a shared `.mcp.json` file in the project. A shared project config should look like this:
@@ -99,8 +106,6 @@ Use `--scope project` instead of `--scope local` if you want Claude Code to writ
     "typescript": {
       "command": "uvx",
       "args": [
-        "--from",
-        "git+https://github.com/jonmmease/jons-mcp-typescript.git",
         "jons-mcp-typescript",
         "."
       ]
@@ -122,8 +127,7 @@ From the TypeScript project root, add the server to Codex:
 ```bash
 cd /path/to/typescript/project
 codex mcp add typescript -- \
-  uvx --from git+https://github.com/jonmmease/jons-mcp-typescript.git \
-  jons-mcp-typescript .
+  uvx jons-mcp-typescript .
 ```
 
 This writes an MCP server entry to Codex's config. The equivalent TOML is:
@@ -132,8 +136,6 @@ This writes an MCP server entry to Codex's config. The equivalent TOML is:
 [mcp_servers.typescript]
 command = "uvx"
 args = [
-  "--from",
-  "git+https://github.com/jonmmease/jons-mcp-typescript.git",
   "jons-mcp-typescript",
   ".",
 ]
@@ -154,7 +156,7 @@ For active development on this MCP server, clone the repo and point your MCP cli
 ```bash
 git clone https://github.com/jonmmease/jons-mcp-typescript.git
 cd jons-mcp-typescript
-uv sync --dev
+uv sync --group dev
 ```
 
 Then configure your MCP client to run:
@@ -388,7 +390,7 @@ result = await preview_rename(
 ```bash
 git clone https://github.com/jonmmease/jons-mcp-typescript.git
 cd jons-mcp-typescript
-uv sync --dev
+uv sync --group dev
 ```
 
 ### Running Tests
@@ -415,4 +417,4 @@ Tests will skip gracefully if dependencies are missing.
 
 ## License
 
-MIT
+MIT. See [LICENSE](LICENSE).

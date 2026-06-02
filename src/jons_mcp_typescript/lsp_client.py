@@ -14,6 +14,7 @@ from inspect import iscoroutinefunction
 from pathlib import Path
 from typing import Any
 
+from . import __version__
 from .constants import REQUEST_TIMEOUT
 from .exceptions import LSPRequestError, ProcessCrashError, VtslsNotFoundError
 
@@ -111,9 +112,11 @@ class VtslsClient:
         # Thread-based I/O
         self._reader_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
+        self._message_task: asyncio.Task | None = None
         self._writer_lock = threading.Lock()
         self._message_queue: queue.Queue = queue.Queue()
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._restart_lock = asyncio.Lock()
 
         # Process watchdog
         self._watchdog: ProcessWatchdog | None = None
@@ -263,22 +266,27 @@ class VtslsClient:
         self._shutting_down = False
 
         # Start reader threads
-        self._reader_thread = threading.Thread(target=self._reader_loop, daemon=True)
-        self._stderr_thread = threading.Thread(target=self._stderr_loop, daemon=True)
+        process = self.process
+        self._reader_thread = threading.Thread(
+            target=self._reader_loop, args=(process,), daemon=True
+        )
+        self._stderr_thread = threading.Thread(
+            target=self._stderr_loop, args=(process,), daemon=True
+        )
         self._reader_thread.start()
         self._stderr_thread.start()
 
         # Process messages from queue
-        asyncio.create_task(self._process_messages())
+        self._message_task = asyncio.create_task(self._process_messages())
 
-    def _reader_loop(self) -> None:
+    def _reader_loop(self, process: subprocess.Popen) -> None:
         """Read messages from stdout in a thread."""
         buffer = b""
         logger.debug("Reader thread started")
 
-        while self.process and not self._shutting_down:
+        while not self._shutting_down:
             try:
-                stdout = self.process.stdout
+                stdout = process.stdout
                 if stdout is None:
                     break
                 # Read one byte at a time to avoid blocking
@@ -338,11 +346,11 @@ class VtslsClient:
                     logger.error(f"Error in reader thread: {e}")
                 break
 
-    def _stderr_loop(self) -> None:
+    def _stderr_loop(self, process: subprocess.Popen) -> None:
         """Read stderr in a thread to prevent deadlock."""
-        while self.process and self.process.stderr and not self._shutting_down:
+        while process.stderr and not self._shutting_down:
             try:
-                line = self.process.stderr.readline()
+                line = process.stderr.readline()
                 if line:
                     decoded = line.decode().strip()
                     if decoded:
@@ -509,7 +517,7 @@ class VtslsClient:
             "initialize",
             {
                 "processId": os.getpid(),
-                "clientInfo": {"name": "typescript-mcp", "version": "0.1.0"},
+                "clientInfo": {"name": "typescript-mcp", "version": __version__},
                 "rootUri": self.project_root.absolute().as_uri(),
                 "rootPath": str(self.project_root.absolute()),
                 "workspaceFolders": [
@@ -773,39 +781,102 @@ class VtslsClient:
         """
         logger.info("Restarting vtsls...")
 
-        # Clean up old process state
-        self._shutting_down = True
-        self._initialized = False
+        async with self._restart_lock:
+            called_from_watchdog = asyncio.current_task() is self._watchdog_task
+            if not called_from_watchdog:
+                await self._stop_watchdog_task()
 
-        # Clear pending requests with error
+            await self._terminate_current_process("Server restarted")
+
+            # Start new process
+            await self._start_process()
+
+            # Re-initialize
+            await self._initialize()
+
+            if not called_from_watchdog:
+                self._watchdog = ProcessWatchdog(max_restarts=3, restart_delay=1.0)
+                self._watchdog_task = asyncio.create_task(self._run_watchdog())
+
+            logger.info("vtsls restarted successfully")
+            if self.process is None:
+                raise RuntimeError("vtsls restart did not create a process")
+            return self.process
+
+    async def _stop_watchdog_task(self) -> None:
+        """Stop and await the watchdog task when it is not the current task."""
+        if self._watchdog:
+            self._watchdog.stop()
+        if self._watchdog_task and self._watchdog_task is not asyncio.current_task():
+            self._watchdog_task.cancel()
+            try:
+                await self._watchdog_task
+            except asyncio.CancelledError:
+                pass
+            self._watchdog_task = None
+            self._watchdog = None
+
+    def _fail_pending_requests(self, message: str) -> None:
+        """Resolve pending LSP requests with a restart/shutdown error."""
         for _request_id, future in list(self.pending_requests.items()):
             if not future.done():
                 future.set_exception(
                     LSPRequestError(
-                        "Server restarted",
+                        message,
                         code=-32000,
                         is_retryable=True,
                     )
                 )
         self.pending_requests.clear()
 
-        # Clear message queue
+    def _clear_message_queue(self) -> None:
+        """Discard queued messages from a previous vtsls process."""
         while not self._message_queue.empty():
             try:
                 self._message_queue.get_nowait()
             except queue.Empty:
                 break
 
-        # Start new process
-        await self._start_process()
+    async def _stop_message_processor(self) -> None:
+        """Cancel the async queue processor for the current process."""
+        if self._message_task:
+            self._message_task.cancel()
+            try:
+                await self._message_task
+            except asyncio.CancelledError:
+                pass
+            self._message_task = None
 
-        # Re-initialize
-        await self._initialize()
+    def _join_io_threads(self) -> None:
+        """Let reader threads from the previous process exit before restart."""
+        for thread in (self._reader_thread, self._stderr_thread):
+            if thread and thread.is_alive():
+                thread.join(timeout=1.0)
+        self._reader_thread = None
+        self._stderr_thread = None
 
-        logger.info("vtsls restarted successfully")
-        if self.process is None:
-            raise RuntimeError("vtsls restart did not create a process")
-        return self.process
+    async def _terminate_current_process(self, pending_message: str) -> None:
+        """Forcefully stop the current vtsls process and clear its I/O state."""
+        process = self.process
+        self._shutting_down = True
+        self._initialized = False
+        self._fail_pending_requests(pending_message)
+        self._clear_message_queue()
+        await self._stop_message_processor()
+
+        if process and process.poll() is None:
+            logger.debug("Terminating vtsls process before restart...")
+            process.terminate()
+            try:
+                await asyncio.to_thread(process.wait, timeout=5)
+            except subprocess.TimeoutExpired:
+                logger.debug("vtsls did not terminate, killing...")
+                process.kill()
+                await asyncio.to_thread(process.wait)
+
+        self._join_io_threads()
+        if self.process is process:
+            self.process = None
 
     async def shutdown(self) -> None:
         """Shutdown the language server gracefully."""
@@ -815,14 +886,7 @@ class VtslsClient:
         logger.debug("Starting shutdown...")
 
         # Stop watchdog first
-        if self._watchdog:
-            self._watchdog.stop()
-        if self._watchdog_task:
-            self._watchdog_task.cancel()
-            try:
-                await self._watchdog_task
-            except asyncio.CancelledError:
-                pass
+        await self._stop_watchdog_task()
 
         try:
             # Send shutdown request first
@@ -840,6 +904,8 @@ class VtslsClient:
         except Exception as e:
             logger.error(f"Error during shutdown: {e}")
             self._shutting_down = True
+        finally:
+            await self._stop_message_processor()
 
         # Terminate process if still running
         if self.process.poll() is None:
@@ -852,6 +918,7 @@ class VtslsClient:
                 self.process.kill()
                 self.process.wait()
 
+        self._join_io_threads()
         self.process = None
         self._initialized = False
         logger.debug("Shutdown complete")

@@ -1,8 +1,13 @@
 """MCP server for TypeScript development via vtsls, Prettier, and ESLint."""
 
-from . import tools  # noqa: F401 - Register tools with MCP
+from importlib.metadata import PackageNotFoundError, version
 
-__version__ = "0.1.0"
+try:
+    __version__ = version("jons-mcp-typescript")
+except PackageNotFoundError:
+    __version__ = "0+unknown"
+
+from . import tools  # noqa: E402,F401 - Register tools with MCP
 
 
 def main() -> None:
