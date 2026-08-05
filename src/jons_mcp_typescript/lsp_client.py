@@ -1,4 +1,4 @@
-"""LSP client for vtsls (Vue/TypeScript Language Server)."""
+"""LSP client for tsgo, the native TypeScript (7+) language server."""
 
 import asyncio
 import json
@@ -15,10 +15,67 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .constants import REQUEST_TIMEOUT
-from .exceptions import LSPRequestError, ProcessCrashError, VtslsNotFoundError
+from .constants import MIN_TYPESCRIPT_MAJOR, REQUEST_TIMEOUT, VERSION_PROBE_TIMEOUT
+from .exceptions import (
+    LanguageServerNotFoundError,
+    LSPRequestError,
+    ProcessCrashError,
+)
 
 logger = logging.getLogger(__name__)
+
+# LSP mode is not part of `tsc --help`; it is how editors drive the native
+# server (the TypeScript VS Code extension spawns the same binary this way).
+LSP_ARGS = ("--lsp", "--stdio")
+
+# Package directories, relative to a node_modules root, that may contain a
+# TypeScript 7+ CLI. `typescript` is the released package; `@typescript/native`
+# and `@typescript/native-preview` are the native builds published while TS 7
+# was in preview, and are still used as install aliases.
+NODE_MODULES_CANDIDATES = (
+    ("typescript", "bin/tsc"),
+    ("@typescript/native", "bin/tsc"),
+    ("@typescript/native-preview", "bin/tsgo"),
+)
+
+
+def _split_command(command: str) -> list[str]:
+    """Split a command string, tolerating unquoted paths that contain spaces."""
+    if Path(command).exists():
+        return [command]
+    return shlex.split(command)
+
+
+def _probe_typescript_major(command: str) -> int | None:
+    """Return the major TypeScript version a candidate CLI reports.
+
+    TypeScript 6 and earlier ship a `tsc` that looks identical on PATH but has
+    no LSP mode, so candidates are version-gated before being accepted.
+
+    Args:
+        command: Command string for the candidate CLI.
+
+    Returns:
+        The major version, or None if the candidate could not be probed.
+    """
+    try:
+        result = subprocess.run(
+            [*_split_command(command), "--version"],
+            capture_output=True,
+            text=True,
+            timeout=VERSION_PROBE_TIMEOUT,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        logger.debug(f"Could not probe version of {command}: {e}")
+        return None
+
+    for token in result.stdout.split():
+        major, _, _ = token.partition(".")
+        if major.isdigit():
+            return int(major)
+
+    logger.debug(f"No version found in output of {command} --version")
+    return None
 
 
 class ProcessWatchdog:
@@ -62,12 +119,12 @@ class ProcessWatchdog:
         while not self._stopped:
             if process.poll() is not None:  # Process died
                 exit_code = process.returncode
-                logger.warning(f"vtsls process died with exit code {exit_code}")
+                logger.warning(f"tsgo process died with exit code {exit_code}")
 
                 if self.restart_count < self.max_restarts:
                     delay = self.restart_delay * (2**self.restart_count)
                     logger.info(
-                        f"Restarting vtsls in {delay}s "
+                        f"Restarting tsgo in {delay}s "
                         f"(attempt {self.restart_count + 1}/{self.max_restarts})"
                     )
                     await asyncio.sleep(delay)
@@ -75,32 +132,32 @@ class ProcessWatchdog:
                     self.restart_count += 1
                 else:
                     raise ProcessCrashError(
-                        f"vtsls crashed {self.max_restarts} times, giving up. "
+                        f"tsgo crashed {self.max_restarts} times, giving up. "
                         f"Last exit code: {exit_code}"
                     )
             await asyncio.sleep(1.0)
         return process
 
 
-class VtslsClient:
-    """Thread-based LSP client for vtsls (Vue/TypeScript Language Server)."""
+class TsgoClient:
+    """Thread-based LSP client for tsgo, the native TypeScript language server."""
 
     def __init__(
         self,
         project_root: Path,
         config: dict[str, Any] | None = None,
-        vtsls_path: str | None = None,
+        server_command: str | None = None,
     ):
-        """Initialize the vtsls client.
+        """Initialize the tsgo client.
 
         Args:
             project_root: Root directory of the TypeScript project.
             config: Optional configuration overrides.
-            vtsls_path: Optional explicit path to vtsls executable.
+            server_command: Optional explicit command for the TypeScript CLI.
         """
         self.project_root = project_root
         self.config = config or {}
-        self.vtsls_path = vtsls_path or self._find_vtsls()
+        self.server_command = server_command or self._find_server_command()
         self.process: subprocess.Popen | None = None
         self.request_id = 0
         self.pending_requests: dict[int, asyncio.Future] = {}
@@ -122,92 +179,57 @@ class VtslsClient:
         self._watchdog: ProcessWatchdog | None = None
         self._watchdog_task: asyncio.Task | None = None
 
-    def _find_vtsls(self) -> str:
-        """Find vtsls executable.
+    def _find_server_command(self) -> str:
+        """Find a TypeScript CLI that can serve LSP.
 
         Discovery order:
-        1. VTSLS_PATH environment variable
-        2. vtsls in PATH (via which)
-        3. npm global installation
+        1. TSGO_PATH environment variable (used verbatim, no version check)
+        2. Project-local node_modules TypeScript packages
+        3. tsgo, then tsc, on PATH
+
+        Candidates other than TSGO_PATH must report TypeScript
+        MIN_TYPESCRIPT_MAJOR or newer, because earlier `tsc` builds look
+        identical on PATH but have no LSP mode.
 
         Returns:
-            Path to vtsls executable.
+            Command string for the TypeScript CLI.
 
         Raises:
-            VtslsNotFoundError: If vtsls cannot be found.
+            LanguageServerNotFoundError: If no suitable CLI can be found.
         """
-        # Check environment variable first
-        if env_path := os.environ.get("VTSLS_PATH"):
-            if Path(env_path).exists():
-                logger.info(f"Using vtsls from VTSLS_PATH: {env_path}")
-                return env_path
-            else:
-                logger.warning(f"VTSLS_PATH set but file not found: {env_path}")
+        if env_command := os.environ.get("TSGO_PATH", "").strip():
+            logger.info(f"Using TypeScript language server from TSGO_PATH: {env_command}")
+            return env_command
 
-        # Try to find vtsls in PATH
-        if path := shutil.which("vtsls"):
-            logger.info(f"Found vtsls in PATH: {path}")
-            return path
-
-        # Try npm global installation
-        try:
-            npm_prefix_result = subprocess.run(
-                ["npm", "prefix", "-g"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            npm_prefix = npm_prefix_result.stdout.strip()
-
-            if npm_prefix:
-                # Standard npm global location
-                node_path = (
-                    Path(npm_prefix)
-                    / "lib"
-                    / "node_modules"
-                    / "@vtsls"
-                    / "language-server"
-                    / "bin"
-                    / "vtsls.js"
-                )
-                if node_path.exists():
-                    logger.info(f"Found vtsls via npm global: {node_path}")
-                    return f"node {shlex.quote(str(node_path))}"
-
-                # Also check without 'lib' (some npm configurations)
-                alt_path = (
-                    Path(npm_prefix)
-                    / "node_modules"
-                    / "@vtsls"
-                    / "language-server"
-                    / "bin"
-                    / "vtsls.js"
-                )
-                if alt_path.exists():
-                    logger.info(f"Found vtsls via npm global (alt): {alt_path}")
-                    return f"node {shlex.quote(str(alt_path))}"
-        except subprocess.TimeoutExpired:
-            logger.warning("npm prefix -g timed out")
-        except FileNotFoundError:
-            logger.debug("npm not found on PATH")
-        except Exception as e:
-            logger.warning(f"Error checking npm global: {e}")
-
-        # Check project-local node_modules
-        local_vtsls = (
-            self.project_root
-            / "node_modules"
-            / "@vtsls"
-            / "language-server"
-            / "bin"
-            / "vtsls.js"
+        node_modules = self.project_root / "node_modules"
+        candidates = [
+            f"node {shlex.quote(str(node_modules / package / relative_bin))}"
+            for package, relative_bin in NODE_MODULES_CANDIDATES
+            if (node_modules / package / relative_bin).exists()
+        ]
+        candidates.extend(
+            shlex.quote(path)
+            for binary in ("tsgo", "tsc")
+            if (path := shutil.which(binary))
         )
-        if local_vtsls.exists():
-            logger.info(f"Found vtsls in local node_modules: {local_vtsls}")
-            return f"node {shlex.quote(str(local_vtsls))}"
 
-        raise VtslsNotFoundError(
-            "vtsls not found. Install it with: npm install -g @vtsls/language-server"
+        for candidate in candidates:
+            major = _probe_typescript_major(candidate)
+            if major is None:
+                continue
+            if major < MIN_TYPESCRIPT_MAJOR:
+                logger.debug(
+                    f"Skipping {candidate}: TypeScript {major} has no LSP mode "
+                    f"(need {MIN_TYPESCRIPT_MAJOR}+)"
+                )
+                continue
+            logger.info(f"Using TypeScript {major} language server: {candidate}")
+            return candidate
+
+        raise LanguageServerNotFoundError(
+            f"No TypeScript {MIN_TYPESCRIPT_MAJOR}+ CLI found. Install it in the "
+            "project with `npm install --save-dev typescript@latest`, or set "
+            "TSGO_PATH to a tsgo/tsc executable."
         )
 
     def is_initialized(self) -> bool:
@@ -215,15 +237,15 @@ class VtslsClient:
         return self._initialized
 
     async def start(self) -> None:
-        """Start the vtsls process and initialize communication."""
+        """Start the tsgo process and initialize communication."""
         if self.process:
             raise RuntimeError("Already started")
 
         # Store event loop for thread-to-async communication
         self._loop = asyncio.get_running_loop()
 
-        logger.info(f"Starting vtsls for project: {self.project_root}")
-        logger.info(f"Using vtsls command: {self.vtsls_path}")
+        logger.info(f"Starting tsgo for project: {self.project_root}")
+        logger.info(f"Using command: {self.server_command}")
 
         await self._start_process()
 
@@ -235,20 +257,14 @@ class VtslsClient:
         self._watchdog_task = asyncio.create_task(self._run_watchdog())
 
     async def _start_process(self) -> None:
-        """Start the vtsls subprocess and reader threads."""
+        """Start the tsgo subprocess and reader threads."""
         # Start process with unbuffered output
         env = os.environ.copy()
         env["NODE_NO_WARNINGS"] = "1"  # Suppress Node.js warnings
 
         try:
-            # Split command for subprocess while preserving quoted paths.
-            if Path(self.vtsls_path).exists():
-                cmd_parts = [self.vtsls_path]
-            else:
-                cmd_parts = shlex.split(self.vtsls_path)
-            # Add --stdio flag if not already present
-            if "--stdio" not in cmd_parts:
-                cmd_parts.append("--stdio")
+            cmd_parts = _split_command(self.server_command)
+            cmd_parts.extend(arg for arg in LSP_ARGS if arg not in cmd_parts)
 
             self.process = subprocess.Popen(
                 cmd_parts,
@@ -260,7 +276,7 @@ class VtslsClient:
                 bufsize=0,  # Unbuffered
             )
         except Exception as e:
-            raise RuntimeError(f"Failed to start vtsls: {e}") from e
+            raise RuntimeError(f"Failed to start tsgo: {e}") from e
 
         # Reset shutdown flag
         self._shutting_down = False
@@ -355,9 +371,9 @@ class VtslsClient:
                     decoded = line.decode().strip()
                     if decoded:
                         if "error" in decoded.lower() or "panic" in decoded.lower():
-                            logger.error(f"vtsls stderr: {decoded}")
+                            logger.error(f"tsgo stderr: {decoded}")
                         else:
-                            logger.debug(f"vtsls stderr: {decoded}")
+                            logger.debug(f"tsgo stderr: {decoded}")
                 else:
                     break
             except Exception:
@@ -491,15 +507,6 @@ class VtslsClient:
                         "completeFunctionCalls": True,
                     },
                 }
-            elif section == "vtsls":
-                # vtsls-specific configuration
-                config_response = {
-                    "experimental": {
-                        "completion": {
-                            "enableServerSideFuzzyMatch": True,
-                        }
-                    }
-                }
 
             # Merge with any user-provided config
             if section in self.config:
@@ -581,6 +588,12 @@ class VtslsClient:
                             "relatedInformation": True,
                             "tagSupport": {"valueSet": [1, 2]},  # Unnecessary, Deprecated
                         },
+                        # tsgo reports TypeScript diagnostics on demand rather
+                        # than pushing them, so pull diagnostics are required.
+                        "diagnostic": {
+                            "dynamicRegistration": False,
+                            "relatedDocumentSupport": False,
+                        },
                         "callHierarchy": {},
                         "semanticTokens": {
                             "requests": {"full": True, "range": True},
@@ -644,7 +657,7 @@ class VtslsClient:
             },
         )
 
-        logger.info(f"vtsls initialized successfully: {result.get('serverInfo', {})}")
+        logger.info(f"tsgo initialized successfully: {result.get('serverInfo', {})}")
 
         # Send initialized notification
         await self.notify("initialized", {})
@@ -660,7 +673,8 @@ class VtslsClient:
 
         Args:
             method: LSP method name.
-            params: Request parameters.
+            params: Request parameters, omitted from the message when None.
+                `shutdown` takes no params and tsgo rejects an empty object.
 
         Returns:
             The result from the server.
@@ -682,14 +696,14 @@ class VtslsClient:
         self.pending_requests[request_id] = future
 
         # Send request
-        await self._send_message(
-            {
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "method": method,
-                "params": params or {},
-            }
-        )
+        message: dict[str, Any] = {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": method,
+        }
+        if params is not None:
+            message["params"] = params
+        await self._send_message(message)
 
         # Wait for response with timeout
         try:
@@ -717,14 +731,15 @@ class VtslsClient:
 
         Args:
             method: LSP method name.
-            params: Notification parameters.
+            params: Notification parameters, omitted from the message when None.
         """
-        await self._send_message(
-            {"jsonrpc": "2.0", "method": method, "params": params or {}}
-        )
+        message: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            message["params"] = params
+        await self._send_message(message)
 
     async def _send_message(self, message: dict[str, Any]) -> None:
-        """Send message to vtsls.
+        """Send message to tsgo.
 
         Args:
             message: The JSON-RPC message to send.
@@ -772,14 +787,14 @@ class VtslsClient:
             logger.error(f"Watchdog error: {e}")
 
     async def restart(self) -> subprocess.Popen:
-        """Restart the vtsls process.
+        """Restart the tsgo process.
 
         Called by the watchdog when the process crashes.
 
         Returns:
             The new process.
         """
-        logger.info("Restarting vtsls...")
+        logger.info("Restarting tsgo...")
 
         async with self._restart_lock:
             called_from_watchdog = asyncio.current_task() is self._watchdog_task
@@ -798,9 +813,9 @@ class VtslsClient:
                 self._watchdog = ProcessWatchdog(max_restarts=3, restart_delay=1.0)
                 self._watchdog_task = asyncio.create_task(self._run_watchdog())
 
-            logger.info("vtsls restarted successfully")
+            logger.info("tsgo restarted successfully")
             if self.process is None:
-                raise RuntimeError("vtsls restart did not create a process")
+                raise RuntimeError("tsgo restart did not create a process")
             return self.process
 
     async def _stop_watchdog_task(self) -> None:
@@ -830,7 +845,7 @@ class VtslsClient:
         self.pending_requests.clear()
 
     def _clear_message_queue(self) -> None:
-        """Discard queued messages from a previous vtsls process."""
+        """Discard queued messages from a previous tsgo process."""
         while not self._message_queue.empty():
             try:
                 self._message_queue.get_nowait()
@@ -856,7 +871,7 @@ class VtslsClient:
         self._stderr_thread = None
 
     async def _terminate_current_process(self, pending_message: str) -> None:
-        """Forcefully stop the current vtsls process and clear its I/O state."""
+        """Forcefully stop the current tsgo process and clear its I/O state."""
         process = self.process
         self._shutting_down = True
         self._initialized = False
@@ -865,12 +880,12 @@ class VtslsClient:
         await self._stop_message_processor()
 
         if process and process.poll() is None:
-            logger.debug("Terminating vtsls process before restart...")
+            logger.debug("Terminating tsgo process before restart...")
             process.terminate()
             try:
                 await asyncio.to_thread(process.wait, timeout=5)
             except subprocess.TimeoutExpired:
-                logger.debug("vtsls did not terminate, killing...")
+                logger.debug("tsgo did not terminate, killing...")
                 process.kill()
                 await asyncio.to_thread(process.wait)
 
@@ -890,14 +905,14 @@ class VtslsClient:
 
         try:
             # Send shutdown request first
-            shutdown_result = await self.request("shutdown", {})
+            shutdown_result = await self.request("shutdown")
             logger.debug(f"Shutdown response: {shutdown_result}")
 
             # Then mark as shutting down to stop message processing
             self._shutting_down = True
 
             # Send exit notification
-            await self.notify("exit", {})
+            await self.notify("exit")
 
             # Give it a moment to exit cleanly
             await asyncio.sleep(0.5)

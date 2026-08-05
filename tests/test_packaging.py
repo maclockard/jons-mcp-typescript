@@ -62,7 +62,7 @@ def test_wheel_includes_daemon_sources_and_excludes_node_modules(tmp_path):
     assert version_line.removeprefix("Version: ").strip()
     assert (
         parsed_metadata["Summary"]
-        == "Model Context Protocol (MCP) server for TypeScript tooling via vtsls, Prettier, ESLint, and oxlint"
+        == "Model Context Protocol (MCP) server for TypeScript tooling via tsgo, Prettier, ESLint, and oxlint"
     )
     assert parsed_metadata["License-Expression"] == "MIT"
     assert parsed_metadata.get_all("License-File") == ["LICENSE"]

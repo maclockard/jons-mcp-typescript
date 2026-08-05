@@ -15,7 +15,7 @@ from jons_mcp_typescript.tools import intelligence
 
 
 class FakeIntelligenceClient:
-    """Fake vtsls client for diagnostics and rename-preview tests."""
+    """Fake language server client for diagnostics and rename-preview tests."""
 
     def __init__(self) -> None:
         self.responses: list[Any] = []
@@ -46,7 +46,6 @@ def harness(monkeypatch: pytest.MonkeyPatch):
     opened: list[str] = []
     closed: list[str] = []
     ensure_calls: list[str | None] = []
-    project_loads: list[str] = []
 
     async def ensure(file_path: str | None = None) -> FakeIntelligenceClient:
         ensure_calls.append(file_path)
@@ -58,28 +57,21 @@ def harness(monkeypatch: pytest.MonkeyPatch):
     async def close_file(client: FakeIntelligenceClient, uri: str) -> None:
         closed.append(uri)
 
-    async def ensure_project_loaded(client: FakeIntelligenceClient, path: Path) -> str:
-        project_loads.append(str(path))
-        return f"config:{path.name}"
-
-    monkeypatch.setattr(intelligence, "ensure_vtsls_indexed", ensure)
-    monkeypatch.setattr(intelligence, "ensure_project_loaded", ensure_project_loaded)
+    monkeypatch.setattr(intelligence, "ensure_language_server_ready", ensure)
     monkeypatch.setattr(intelligence, "open_file", open_file)
     monkeypatch.setattr(intelligence, "close_file", close_file)
-    return fake, opened, closed, ensure_calls, project_loads
+    return fake, opened, closed, ensure_calls
 
 
 @pytest.mark.asyncio
 async def test_diagnostics_sorts_paginates_and_closes(
     tool_project: Path,
     monkeypatch: pytest.MonkeyPatch,
-    harness: tuple[
-        FakeIntelligenceClient, list[str], list[str], list[str | None], list[str]
-    ],
+    harness: tuple[FakeIntelligenceClient, list[str], list[str], list[str | None]],
 ):
-    _fake, opened, closed, ensure_calls, project_loads = harness
+    _fake, opened, closed, ensure_calls = harness
 
-    async def wait(uri: str) -> list[dict[str, Any]]:
+    async def fetch(client: FakeIntelligenceClient, uri: str) -> list[dict[str, Any]]:
         return [
             {
                 "severity": 2,
@@ -93,7 +85,7 @@ async def test_diagnostics_sorts_paginates_and_closes(
             },
         ]
 
-    monkeypatch.setattr(intelligence, "wait_for_diagnostics", wait)
+    monkeypatch.setattr(intelligence, "fetch_diagnostics", fetch)
 
     result = await intelligence.diagnostics("src/main.ts", limit=1, offset=0)
 
@@ -109,41 +101,34 @@ async def test_diagnostics_sorts_paginates_and_closes(
     ]
     assert result_dict["hasMore"] is True
     assert ensure_calls == ["src/main.ts"]
-    assert project_loads == []
     assert sorted(opened) == sorted(closed)
 
 
 @pytest.mark.asyncio
-async def test_diagnostics_closes_file_when_wait_fails(
+async def test_diagnostics_closes_file_when_fetch_fails(
     tool_project: Path,
     monkeypatch: pytest.MonkeyPatch,
-    harness: tuple[
-        FakeIntelligenceClient, list[str], list[str], list[str | None], list[str]
-    ],
+    harness: tuple[FakeIntelligenceClient, list[str], list[str], list[str | None]],
 ):
-    _fake, opened, closed, _ensure_calls, project_loads = harness
+    _fake, opened, closed, _ensure_calls = harness
 
-    async def wait(uri: str) -> list[dict[str, Any]]:
+    async def fetch(client: FakeIntelligenceClient, uri: str) -> list[dict[str, Any]]:
         raise RuntimeError("diagnostics failed")
 
-    monkeypatch.setattr(intelligence, "wait_for_diagnostics", wait)
+    monkeypatch.setattr(intelligence, "fetch_diagnostics", fetch)
 
     with pytest.raises(RuntimeError, match="diagnostics failed"):
         await intelligence.diagnostics("src/main.ts")
 
     assert sorted(opened) == sorted(closed)
-    assert project_loads == []
 
 
 @pytest.mark.asyncio
 async def test_preview_rename_returns_error_when_prepare_rename_rejects(
     tool_project: Path,
-    harness: tuple[
-        FakeIntelligenceClient, list[str], list[str], list[str | None], list[str]
-    ],
+    harness: tuple[FakeIntelligenceClient, list[str], list[str], list[str | None]],
 ):
-    fake, opened, closed, _ensure_calls, project_loads = harness
-    source = tool_project / "src" / "main.ts"
+    fake, opened, closed, _ensure_calls = harness
     fake.responses = [None]
 
     result = await intelligence.preview_rename(
@@ -154,7 +139,6 @@ async def test_preview_rename_returns_error_when_prepare_rename_rejects(
     )
 
     assert result == RenamePreviewError(error="Symbol cannot be renamed")
-    assert project_loads == [str(source)]
     assert [call[0] for call in fake.calls] == ["textDocument/prepareRename"]
     assert sorted(opened) == sorted(closed)
 
@@ -196,13 +180,10 @@ async def test_preview_rename_returns_error_when_prepare_rename_rejects(
 )
 async def test_preview_rename_normalizes_edit_shapes(
     tool_project: Path,
-    harness: tuple[
-        FakeIntelligenceClient, list[str], list[str], list[str | None], list[str]
-    ],
+    harness: tuple[FakeIntelligenceClient, list[str], list[str], list[str | None]],
     edit: dict[str, Any],
 ):
-    fake, opened, closed, _ensure_calls, project_loads = harness
-    source = tool_project / "src" / "main.ts"
+    fake, opened, closed, _ensure_calls = harness
     fake.responses = [RuntimeError("unsupported"), edit]
 
     result = await intelligence.preview_rename(
@@ -226,7 +207,6 @@ async def test_preview_rename_normalizes_edit_shapes(
         ],
         "totalEdits": 1,
     }
-    assert project_loads == [str(source)]
     assert [call[0] for call in fake.calls] == [
         "textDocument/prepareRename",
         "textDocument/rename",
@@ -246,14 +226,11 @@ async def test_preview_rename_normalizes_edit_shapes(
 @pytest.mark.asyncio
 async def test_preview_rename_normalizes_failed_results(
     tool_project: Path,
-    harness: tuple[
-        FakeIntelligenceClient, list[str], list[str], list[str | None], list[str]
-    ],
+    harness: tuple[FakeIntelligenceClient, list[str], list[str], list[str | None]],
     rename_result: Any,
     expected: dict[str, Any],
 ):
-    fake, opened, closed, _ensure_calls, project_loads = harness
-    source = tool_project / "src" / "main.ts"
+    fake, opened, closed, _ensure_calls = harness
     fake.responses = [{"range": {}}, rename_result]
 
     result = await intelligence.preview_rename(
@@ -265,5 +242,4 @@ async def test_preview_rename_normalizes_failed_results(
 
     assert isinstance(result, RenamePreviewError)
     assert result.model_dump() == expected
-    assert project_loads == [str(source)]
     assert sorted(opened) == sorted(closed)

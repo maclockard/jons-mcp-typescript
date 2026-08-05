@@ -24,23 +24,18 @@ class LSPRequestError(Exception):
         self.is_retryable = is_retryable
 
 
-class VtslsNotInitializedError(Exception):
-    """Exception raised when vtsls is not initialized."""
+class LanguageServerNotInitializedError(Exception):
+    """Exception raised when the TypeScript language server is not initialized."""
     pass
 
 
 class DocumentSyncError(Exception):
-    """Exception raised when a document cannot be synced with vtsls."""
+    """Exception raised when a document cannot be synced with the language server."""
     pass
 
 
-class ProjectLoadError(Exception):
-    """Exception raised when vtsls cannot load the TypeScript project graph."""
-    pass
-
-
-class VtslsNotFoundError(Exception):
-    """Exception raised when vtsls executable is not found."""
+class LanguageServerNotFoundError(Exception):
+    """Exception raised when a TypeScript 7+ language server cannot be found."""
     pass
 
 

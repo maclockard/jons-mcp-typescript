@@ -1,10 +1,10 @@
 # jons-mcp-typescript
 
-Model Context Protocol (MCP) server for TypeScript tooling via vtsls, Prettier, ESLint, and oxlint.
+Model Context Protocol (MCP) server for TypeScript tooling via tsgo, Prettier, ESLint, and oxlint.
 
 ## Features
 
-- **TypeScript Language Server Integration** - Full LSP support via vtsls for code navigation, symbol information, and type checking
+- **Native TypeScript Language Server** - Full LSP support via tsgo, the language server built into TypeScript 7+, so type information and diagnostics match what the project's own `tsc` reports
 - **Prettier Formatting** - Code formatting with automatic config resolution
 - **Configured Linting** - ESLint or oxlint linting with auto-fix support
 - **Unified Operations** - Combined check and fix tools for efficient workflows
@@ -28,15 +28,21 @@ uvx --from git+https://github.com/jonmmease/jons-mcp-typescript.git \
 
 1. **Python 3.10+** with `uv`
 2. **Node.js 18.18+**, Node.js 20.9+, or a newer supported Node.js release. If your target project uses oxlint, use a Node.js version supported by that project-local oxlint release.
-3. **vtsls** - TypeScript language server, installed globally or in the TypeScript project:
+3. **TypeScript 7 or newer** - supplies the `tsgo` language server, installed
+   in the TypeScript project or globally. A project-local install is preferred,
+   so semantic results match the compiler the project builds with:
    ```bash
-   # Global install
-   npm install -g @vtsls/language-server
-
-   # Or project-local install
+   # Project-local install (preferred)
    cd /path/to/typescript/project
-   npm install -D @vtsls/language-server
+   npm install -D typescript@^7
+
+   # Or global install
+   npm install -g typescript@^7
    ```
+   TypeScript 6 and earlier cannot serve LSP, so they are skipped during
+   discovery. Monorepos that keep an older `typescript` for tooling which needs
+   the classic JS compiler API can install the native build under another name
+   (for example `@typescript/native`) and it will still be found.
 4. **Project-local Prettier and configured linter dependencies** in the TypeScript project you run the server against:
    ```bash
    cd /path/to/typescript/project
@@ -75,7 +81,7 @@ uv sync --group dev
 
 # Install TypeScript project dependencies used by the server
 cd /path/to/your/typescript/project
-npm install -D @vtsls/language-server prettier eslint
+npm install -D typescript@^7 prettier eslint
 # Or replace eslint with oxlint for oxlint-only projects
 
 # Run against current directory
@@ -258,14 +264,12 @@ URI, one-based replacement range, and `newText` values, plus `totalEdits`. It
 does not write to disk by itself.
 
 In monorepos, semantic tools such as `references`, `implementation`, and
-`preview_rename` are limited to the TypeScript project scope that vtsls can see
-for the probed file. A root solution `tsconfig.json` or editor-equivalent
-project setup can make more packages visible, but the server does not
-auto-index or preload every workspace package. Without that TypeScript project
-coverage, sibling or downstream packages may be omitted from semantic results.
-TypeScript project loading is lazy, so the first call against a newly probed
-package can occasionally report that the project is not ready; retrying the
-same tool shortly is usually enough once vtsls finishes loading that project.
+`preview_rename` are limited to the TypeScript project scope the language
+server can see for the probed file. A root solution `tsconfig.json` or
+editor-equivalent project setup can make more packages visible, but the server
+does not auto-index or preload every workspace package. Without that TypeScript
+project coverage, sibling or downstream packages may be omitted from semantic
+results.
 
 ### Position Inputs And Results
 
@@ -356,15 +360,15 @@ result = await preview_rename(
 │                   │                    │                        │
 │                   ▼                    ▼                        │
 │  ┌─────────────────────┐   ┌─────────────────────────────────┐ │
-│  │    VtslsClient      │   │   FormatterLinterDaemon        │  │
+│  │     TsgoClient      │   │   FormatterLinterDaemon        │  │
 │  │  (LSP over stdio)   │   │   (JSON Lines over stdio)      │  │
 │  └─────────────────────┘   └─────────────────────────────────┘ │
 └─────────────────────────────────────────────────────────────────┘
            │                            │
            ▼                            ▼
 ┌─────────────────────┐   ┌─────────────────────────────────────┐
-│       vtsls         │   │         Node.js Daemon              │
-│  (TypeScript LSP)   │   │  ┌─────────────────────────────┐    │
+│        tsgo         │   │         Node.js Daemon              │
+│ (TypeScript 7+ LSP) │   │  ┌─────────────────────────────┐    │
 │                     │   │  │   PrettierManager          │    │
 │                     │   │  │   LinterManager            │    │
 │                     │   │  │   ESLint / oxlint          │    │
@@ -378,7 +382,7 @@ result = await preview_rename(
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `VTSLS_PATH` | Path to vtsls executable | Auto-detected |
+| `TSGO_PATH` | Path to a TypeScript CLI that serves LSP (used verbatim, without a version check) | Auto-detected |
 | `LOG_LEVEL` | Logging level (DEBUG, INFO, etc.) | INFO |
 
 ### Config Resolution
@@ -389,10 +393,12 @@ result = await preview_rename(
   `package.json` `eslintConfig`) win over oxlint configs
   (`.oxlintrc.json`, `.oxlintrc.jsonc`, or `oxlint.config.*`). If no lint
   config exists, lint tools return a skipped result instead of failing.
-- **TypeScript**: Uses vtsls and the TypeScript project that vtsls associates
-  with the probed file. In monorepos, cross-package semantic coverage depends
-  on your `tsconfig.json`/project-reference setup rather than server-side
-  workspace preloading.
+- **TypeScript**: Resolves a TypeScript 7+ CLI from `TSGO_PATH`, then the
+  project's `node_modules`, then `tsgo`/`tsc` on `PATH`, and uses the
+  TypeScript project the language server associates with the probed file. In
+  monorepos, cross-package semantic coverage depends on your
+  `tsconfig.json`/project-reference setup rather than server-side workspace
+  preloading.
 
 ## Development
 
@@ -422,7 +428,7 @@ uv run pytest tests/test_utils.py -v
 Integration tests require:
 - Node.js 18.18+, Node.js 20.9+, or a newer supported Node.js release
 - Node.js 20.19+ for oxlint integration tests when using current oxlint releases
-- vtsls installed globally or in the temporary test project
+- TypeScript 7+ available via `TSGO_PATH`, `tsgo`, or `tsc` on `PATH`
 - Prettier plus ESLint or oxlint available to the temporary test project
 
 Tests will skip gracefully if dependencies are missing.

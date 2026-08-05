@@ -4,6 +4,7 @@ Navigation tools: definition, type_definition, implementation, references
 Information tools: symbol_info, type_info_of_reference
 """
 
+import asyncio
 from typing import Any
 
 from fastmcp import Context
@@ -21,8 +22,7 @@ from ..schemas import (
 )
 from ..server import (
     close_file,
-    ensure_project_loaded,
-    ensure_vtsls_indexed,
+    ensure_language_server_ready,
     mcp,
     open_file,
     resolve_project_file,
@@ -132,9 +132,6 @@ async def definition(
 ) -> NavigationResult:
     """Jump to where a symbol is defined.
 
-    TypeScript project loading is lazy; if vtsls is still loading a newly
-    probed project, a transient project-loading error can usually be retried.
-
     Args:
         file_path: Path to the TypeScript/JavaScript file
         line: One-based line number, matching editor/Read output.
@@ -143,13 +140,12 @@ async def definition(
     Returns: NavigationResult with normalized target locations and one-based ranges.
     """
     project_file = resolve_project_file(file_path)
-    client = await ensure_vtsls_indexed(file_path)
+    client = await ensure_language_server_ready(file_path)
     file_uri = project_file.uri
     position = public_position_to_lsp(line, character)
     await open_file(client, project_file.path, file_uri)
 
     try:
-        await ensure_project_loaded(client, project_file.path)
         result = await client.request(
             "textDocument/definition",
             {
@@ -172,9 +168,6 @@ async def type_definition(
 ) -> NavigationResult:
     """Jump to the type definition of a symbol.
 
-    TypeScript project loading is lazy; if vtsls is still loading a newly
-    probed project, a transient project-loading error can usually be retried.
-
     Args:
         file_path: Path to the TypeScript/JavaScript file
         line: One-based line number, matching editor/Read output.
@@ -183,13 +176,12 @@ async def type_definition(
     Returns: NavigationResult with normalized target locations and one-based ranges.
     """
     project_file = resolve_project_file(file_path)
-    client = await ensure_vtsls_indexed(file_path)
+    client = await ensure_language_server_ready(file_path)
     file_uri = project_file.uri
     position = public_position_to_lsp(line, character)
     await open_file(client, project_file.path, file_uri)
 
     try:
-        await ensure_project_loaded(client, project_file.path)
         result = await client.request(
             "textDocument/typeDefinition",
             {
@@ -212,11 +204,9 @@ async def implementation(
 ) -> NavigationResult:
     """Find implementations of interfaces or abstract classes.
 
-    Results come from the TypeScript project scope vtsls has loaded for the
-    probe file. In monorepos without a root solution tsconfig, this may not
-    include implementations in sibling or downstream packages.
-    TypeScript project loading is lazy; if vtsls is still loading a newly
-    probed project, a transient project-loading error can usually be retried.
+    Results come from the TypeScript project scope the language server has
+    loaded for the probe file. In monorepos without a root solution tsconfig,
+    this may not include implementations in sibling or downstream packages.
 
     Args:
         file_path: Path to the TypeScript/JavaScript file
@@ -226,13 +216,12 @@ async def implementation(
     Returns: NavigationResult with normalized target locations and one-based ranges.
     """
     project_file = resolve_project_file(file_path)
-    client = await ensure_vtsls_indexed(file_path)
+    client = await ensure_language_server_ready(file_path)
     file_uri = project_file.uri
     position = public_position_to_lsp(line, character)
     await open_file(client, project_file.path, file_uri)
 
     try:
-        await ensure_project_loaded(client, project_file.path)
         result = await client.request(
             "textDocument/implementation",
             {
@@ -258,11 +247,9 @@ async def references(
 ) -> ReferencesResult:
     """Find all usages of a symbol.
 
-    Results come from the TypeScript project scope vtsls has loaded for the
-    probe file. In monorepos without a root solution tsconfig, this may not
-    include usages in sibling or downstream packages. TypeScript project loading
-    is lazy; if vtsls is still loading a newly probed project, a transient
-    project-loading error can usually be retried.
+    Results come from the TypeScript project scope the language server has
+    loaded for the probe file. In monorepos without a root solution tsconfig,
+    this may not include usages in sibling or downstream packages.
 
     Args:
         file_path: Path to the TypeScript/JavaScript file
@@ -273,16 +260,15 @@ async def references(
         offset: Number of results to skip
 
     Returns: ReferencesResult. Each item includes a file URI and one-based range.
-        Results are limited to the TypeScript project scope vtsls can see.
+        Results are limited to the TypeScript project scope the server can see.
     """
     project_file = resolve_project_file(file_path)
-    client = await ensure_vtsls_indexed(file_path)
+    client = await ensure_language_server_ready(file_path)
     file_uri = project_file.uri
     position = public_position_to_lsp(line, character)
     await open_file(client, project_file.path, file_uri)
 
     try:
-        await ensure_project_loaded(client, project_file.path)
         result = await client.request(
             "textDocument/references",
             {
@@ -337,7 +323,7 @@ async def document_symbols(
     Returns: DocumentSymbolsResult with symbol names, kinds, and one-based ranges.
     """
     project_file = resolve_project_file(file_path)
-    client = await ensure_vtsls_indexed(file_path)
+    client = await ensure_language_server_ready(file_path)
     file_uri = project_file.uri
     await open_file(client, project_file.path, file_uri)
 
@@ -416,9 +402,6 @@ async def symbol_info(
 ) -> SymbolInfoResult:
     """Get type signature and docs for any symbol.
 
-    TypeScript project loading is lazy; if vtsls is still loading a newly
-    probed project, a transient project-loading error can usually be retried.
-
     Args:
         file_path: Path to the TypeScript/JavaScript file
         line: One-based line number, matching editor/Read output.
@@ -428,13 +411,12 @@ async def symbol_info(
         SymbolInfoResult with content (type signature and docs) and one-based source range.
     """
     project_file = resolve_project_file(file_path)
-    client = await ensure_vtsls_indexed(file_path)
+    client = await ensure_language_server_ready(file_path)
     file_uri = project_file.uri
     position = public_position_to_lsp(line, character)
     await open_file(client, project_file.path, file_uri)
 
     try:
-        await ensure_project_loaded(client, project_file.path)
         result = await client.request(
             "textDocument/hover",
             {
@@ -471,8 +453,6 @@ async def type_info_of_reference(
     location, such as `user` in `user.name` or a standalone `user;`, not on the
     declaration name in `const user = ...`. Returned fields and methods are the
     members available on that reference at the probe location.
-    TypeScript project loading is lazy; if vtsls is still loading a newly
-    probed project, a transient project-loading error can usually be retried.
 
     Args:
         file_path: Path to the TypeScript/JavaScript file
@@ -484,28 +464,23 @@ async def type_info_of_reference(
 
     Returns:
         TypeInfoResult with:
-        - displayString: Exact TypeScript quickinfo display string
-        - kind: TypeScript quickinfo kind, such as const, function, or class
+        - displayString: TypeScript display string for the reference, such as
+          `const user: User` or `(method) Foo.bar(a: string): void`
+        - kind: Declaration kind derived from displayString, such as const,
+          function, class, method, or property; null when it cannot be derived
         - fields: List of field definitions with name and type
         - methods: Paginated list of methods with signatures
         - sourceLocation: File URI and normalized one-based range for the type
           definition (if available)
     """
     project_file = resolve_project_file(file_path)
-    client = await ensure_vtsls_indexed(file_path)
+    client = await ensure_language_server_ready(file_path)
     file_uri = project_file.uri
     position = public_position_to_lsp(line, character)
     await open_file(client, project_file.path, file_uri)
 
     try:
-        await ensure_project_loaded(client, project_file.path)
-
-        quickinfo = await _get_quickinfo(
-            client,
-            project_file.path,
-            line,
-            character,
-        )
+        quickinfo = await _get_quickinfo(client, file_uri, position)
 
         type_def_result = await client.request(
             "textDocument/typeDefinition",
@@ -592,37 +567,86 @@ async def type_info_of_reference(
         await close_file(client, file_uri)
 
 
+# Leading keywords in a hover display string that name the declaration kind.
+# tsserver reports namespaces as "module", so that one is mapped rather than
+# passed through.
+_DECLARATION_KEYWORD_KINDS = {
+    "const": "const",
+    "let": "let",
+    "var": "var",
+    "function": "function",
+    "class": "class",
+    "interface": "interface",
+    "type": "type",
+    "enum": "enum",
+    "namespace": "module",
+    "module": "module",
+    "import": "alias",
+}
+
+
 async def _get_quickinfo(
     client: Any,
-    file_path: Any,
-    line: int,
-    character: int,
+    file_uri: str,
+    position: dict[str, int],
 ) -> dict[str, str | None]:
-    """Return exact tsserver quickinfo display fields for a public position."""
+    """Return TypeScript display fields for an LSP position.
+
+    The native server has no raw tsserver tunnel, so the display string is the
+    fenced code block of `textDocument/hover`, which carries the same text
+    tsserver's quickinfo `displayString` does.
+    """
     response = await client.request(
-        "workspace/executeCommand",
-        {
-            "command": "typescript.tsserverRequest",
-            "arguments": [
-                "quickinfo",
-                {
-                    "file": str(file_path),
-                    "line": max(line, 1),
-                    "offset": max(character, 1),
-                },
-            ],
-        },
+        "textDocument/hover",
+        {"textDocument": {"uri": file_uri}, "position": position},
     )
-    body = response.get("body") if isinstance(response, dict) else None
-    if not isinstance(body, dict):
+
+    if not isinstance(response, dict):
         return {"displayString": "", "kind": None}
 
-    display_string = body.get("displayString")
-    kind = body.get("kind")
+    display_string = _hover_display_string(response.get("contents"))
     return {
-        "displayString": display_string if isinstance(display_string, str) else "",
-        "kind": kind if isinstance(kind, str) else None,
+        "displayString": display_string,
+        "kind": _display_string_kind(display_string),
     }
+
+
+def _hover_display_string(contents: Any) -> str:
+    """Return the fenced code block of hover contents, or the plain text."""
+    text = _hover_contents_to_text(contents)
+    if "```" not in text:
+        return text.strip()
+
+    lines = text.split("\n")
+    block: list[str] = []
+    in_block = False
+    for line in lines:
+        if line.startswith("```"):
+            if in_block:
+                break
+            in_block = True
+            continue
+        if in_block:
+            block.append(line)
+
+    return "\n".join(block).strip()
+
+
+def _display_string_kind(display_string: str) -> str | None:
+    """Derive a tsserver-style kind from a TypeScript display string.
+
+    Members are prefixed parenthetically by TypeScript itself, as in
+    `(method) Foo.bar(): void`; declarations lead with their keyword.
+    """
+    stripped = display_string.lstrip()
+    if stripped.startswith("("):
+        parenthetical, _, _ = stripped[1:].partition(")")
+        if parenthetical and "\n" not in parenthetical:
+            return parenthetical
+        return None
+
+    first_word, _, _ = stripped.partition(" ")
+    return _DECLARATION_KEYWORD_KINDS.get(first_word)
 
 
 def _hover_contents_to_text(contents: Any) -> str:
@@ -707,13 +731,41 @@ async def _get_member_completion_items(
                 "context": {"triggerKind": 2, "triggerCharacter": "."},
             },
         )
+
+        if not completions:
+            return []
+        if isinstance(completions, dict):
+            items = completions.get("items", [])
+        else:
+            items = completions
+        items = [item for item in items if isinstance(item, dict)]
+
+        # Resolution must happen while the dotted content is still synced,
+        # because each item's resolve data refers to offsets in that content.
+        return await _resolve_completion_items(client, items)
     finally:
         await sync_open_file_content(client, file_uri, original_content)
 
-    if not completions:
-        return []
-    if isinstance(completions, dict):
-        items = completions.get("items", [])
-    else:
-        items = completions
-    return [item for item in items if isinstance(item, dict)]
+
+async def _resolve_completion_items(
+    client: Any, items: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Fill in `detail`/`documentation` for completion items that lack them.
+
+    The native server returns bare completion items and supplies member types
+    and signatures only via completionItem/resolve.
+    """
+    unresolved = [index for index, item in enumerate(items) if not item.get("detail")]
+    if not unresolved:
+        return items
+
+    resolved = await asyncio.gather(
+        *(client.request("completionItem/resolve", items[index]) for index in unresolved),
+        return_exceptions=True,
+    )
+
+    for index, result in zip(unresolved, resolved, strict=True):
+        if isinstance(result, dict):
+            items[index] = {**items[index], **result}
+
+    return items

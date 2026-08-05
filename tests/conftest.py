@@ -25,8 +25,8 @@ def temp_project() -> Generator[Path, None, None]:
 
 
 @pytest.fixture
-def mock_vtsls_process() -> MagicMock:
-    """Create a mock vtsls subprocess.
+def mock_server_process() -> MagicMock:
+    """Create a mock language server subprocess.
 
     Returns:
         MagicMock configured as a subprocess.Popen instance.
@@ -53,15 +53,11 @@ def tool_project(tmp_path: Path) -> Generator[Path, None, None]:
     (src_dir / "main.ts").write_text("const value = 1;\n", encoding="utf-8")
 
     server._project_root = project_root
-    server.current_diagnostics.clear()
     server.document_states.clear()
-    server.pending_diagnostics_events.clear()
     try:
         yield project_root
     finally:
         server._project_root = None
-        server.vtsls = None
+        server.language_server = None
         server.daemon = None
-        server.current_diagnostics.clear()
         server.document_states.clear()
-        server.pending_diagnostics_events.clear()

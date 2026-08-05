@@ -194,16 +194,16 @@ async def test_check_all_typescript_branch_uses_fresh_diagnostics(
     async def open_file(client: object, path: Path, uri: str) -> None:
         events.append(f"open:{path.name}:{uri.startswith('file://')}")
 
-    async def wait(uri: str) -> list[dict[str, Any]]:
-        events.append(f"wait:{uri.startswith('file://')}")
+    async def fetch(client: object, uri: str) -> list[dict[str, Any]]:
+        events.append(f"fetch:{uri.startswith('file://')}")
         return diagnostics
 
     async def close_file(client: object, uri: str) -> None:
         events.append(f"close:{uri.startswith('file://')}")
 
-    monkeypatch.setattr(unified, "ensure_vtsls_indexed", ensure)
+    monkeypatch.setattr(unified, "ensure_language_server_ready", ensure)
     monkeypatch.setattr(unified, "open_file", open_file)
-    monkeypatch.setattr(unified, "wait_for_diagnostics", wait)
+    monkeypatch.setattr(unified, "fetch_diagnostics", fetch)
     monkeypatch.setattr(unified, "close_file", close_file)
 
     result = await unified.check_all(
@@ -232,7 +232,7 @@ async def test_check_all_typescript_branch_uses_fresh_diagnostics(
     assert events == [
         "ensure:src/main.ts",
         "open:main.ts:True",
-        "wait:True",
+        "fetch:True",
         "close:True",
     ]
 

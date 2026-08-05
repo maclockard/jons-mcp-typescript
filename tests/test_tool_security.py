@@ -76,7 +76,7 @@ def fail_if_backends_are_reached(monkeypatch: pytest.MonkeyPatch) -> None:
             monkeypatch.setattr(module, "get_daemon", fail_backend)
 
     for module in (language, intelligence, unified):
-        monkeypatch.setattr(module, "ensure_vtsls_indexed", fail_async_backend)
+        monkeypatch.setattr(module, "ensure_language_server_ready", fail_async_backend)
 
 
 @pytest.mark.parametrize("tool_name", sorted(tool_calls()))

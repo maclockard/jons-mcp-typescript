@@ -42,7 +42,6 @@ def harness(monkeypatch: pytest.MonkeyPatch):
     opened: list[str] = []
     closed: list[str] = []
     ensure_calls: list[str | None] = []
-    project_loads: list[str] = []
 
     async def ensure(file_path: str | None = None) -> FakeLanguageClient:
         ensure_calls.append(file_path)
@@ -54,15 +53,10 @@ def harness(monkeypatch: pytest.MonkeyPatch):
     async def close_file(client: FakeLanguageClient, uri: str) -> None:
         closed.append(uri)
 
-    async def ensure_project_loaded(client: FakeLanguageClient, path: Path) -> str:
-        project_loads.append(str(path))
-        return f"config:{path.name}"
-
-    monkeypatch.setattr(language, "ensure_vtsls_indexed", ensure)
-    monkeypatch.setattr(language, "ensure_project_loaded", ensure_project_loaded)
+    monkeypatch.setattr(language, "ensure_language_server_ready", ensure)
     monkeypatch.setattr(language, "open_file", open_file)
     monkeypatch.setattr(language, "close_file", close_file)
-    return fake, opened, closed, ensure_calls, project_loads
+    return fake, opened, closed, ensure_calls
 
 
 def test_language_return_annotations_use_public_models():
@@ -86,14 +80,11 @@ def test_language_return_annotations_use_public_models():
 @pytest.mark.asyncio
 async def test_navigation_tools_open_request_and_close(
     tool_project: Path,
-    harness: tuple[
-        FakeLanguageClient, list[str], list[str], list[str | None], list[str]
-    ],
+    harness: tuple[FakeLanguageClient, list[str], list[str], list[str | None]],
     tool: Any,
     lsp_method: str,
 ):
-    fake, opened, closed, ensure_calls, project_loads = harness
-    source = tool_project / "src" / "main.ts"
+    fake, opened, closed, ensure_calls = harness
     location = {
         "uri": "file:///project/src/main.ts",
         "range": {"start": {"line": 2, "character": 4}},
@@ -113,7 +104,6 @@ async def test_navigation_tools_open_request_and_close(
         "totalItems": 1,
     }
     assert ensure_calls == ["src/main.ts"]
-    assert project_loads == [str(source)]
     assert sorted(opened) == sorted(closed)
     expected_calls = [
         (
@@ -138,13 +128,11 @@ async def test_navigation_tools_open_request_and_close(
 @pytest.mark.asyncio
 async def test_navigation_tools_normalize_location_links(
     tool_project: Path,
-    harness: tuple[
-        FakeLanguageClient, list[str], list[str], list[str | None], list[str]
-    ],
+    harness: tuple[FakeLanguageClient, list[str], list[str], list[str | None]],
     tool: Any,
     lsp_method: str,
 ):
-    fake, _opened, _closed, _ensure_calls, _project_loads = harness
+    fake, _opened, _closed, _ensure_calls = harness
     fake.responses[lsp_method] = [
         {
             "originSelectionRange": {
@@ -213,13 +201,11 @@ async def test_navigation_tools_normalize_location_links(
 @pytest.mark.asyncio
 async def test_navigation_tools_return_empty_result_for_missing_targets(
     tool_project: Path,
-    harness: tuple[
-        FakeLanguageClient, list[str], list[str], list[str | None], list[str]
-    ],
+    harness: tuple[FakeLanguageClient, list[str], list[str], list[str | None]],
     tool: Any,
     lsp_method: str,
 ):
-    fake, _opened, _closed, _ensure_calls, _project_loads = harness
+    fake, _opened, _closed, _ensure_calls = harness
     fake.responses[lsp_method] = None
 
     result = await tool("src/main.ts", line=2, character=3)
@@ -230,12 +216,9 @@ async def test_navigation_tools_return_empty_result_for_missing_targets(
 @pytest.mark.asyncio
 async def test_references_sorts_and_paginates(
     tool_project: Path,
-    harness: tuple[
-        FakeLanguageClient, list[str], list[str], list[str | None], list[str]
-    ],
+    harness: tuple[FakeLanguageClient, list[str], list[str], list[str | None]],
 ):
-    fake, opened, closed, _ensure_calls, project_loads = harness
-    source = tool_project / "src" / "main.ts"
+    fake, opened, closed, _ensure_calls = harness
     fake.responses["textDocument/references"] = [
         {
             "uri": "file:///project/b.ts",
@@ -271,7 +254,6 @@ async def test_references_sorts_and_paginates(
     ]
     assert [item["offset"] for item in result_dict["items"]] == [1, 2]
     assert result_dict["hasMore"] is False
-    assert project_loads == [str(source)]
     assert opened == closed
     assert fake.calls[0][1]["context"] == {"includeDeclaration": False}
 
@@ -279,11 +261,9 @@ async def test_references_sorts_and_paginates(
 @pytest.mark.asyncio
 async def test_document_symbols_flattens_sorts_and_closes(
     tool_project: Path,
-    harness: tuple[
-        FakeLanguageClient, list[str], list[str], list[str | None], list[str]
-    ],
+    harness: tuple[FakeLanguageClient, list[str], list[str], list[str | None]],
 ):
-    fake, opened, closed, _ensure_calls, project_loads = harness
+    fake, opened, closed, _ensure_calls = harness
     fake.responses["textDocument/documentSymbol"] = [
         {
             "name": "User",
@@ -314,19 +294,15 @@ async def test_document_symbols_flattens_sorts_and_closes(
         {"line": 6, "character": 1},
         {"line": 7, "character": 3},
     ]
-    assert project_loads == []
     assert opened == closed
 
 
 @pytest.mark.asyncio
 async def test_symbol_info_normalizes_hover_content(
     tool_project: Path,
-    harness: tuple[
-        FakeLanguageClient, list[str], list[str], list[str | None], list[str]
-    ],
+    harness: tuple[FakeLanguageClient, list[str], list[str], list[str | None]],
 ):
-    fake, opened, closed, _ensure_calls, project_loads = harness
-    source = tool_project / "src" / "main.ts"
+    fake, opened, closed, _ensure_calls = harness
     fake.responses["textDocument/hover"] = {
         "contents": [{"value": "const value: number"}, "docs"],
         "range": {"start": {"line": 0, "character": 0}},
@@ -338,18 +314,15 @@ async def test_symbol_info_normalizes_hover_content(
         "content": "const value: number\ndocs",
         "range": {"start": {"line": 1, "character": 1}},
     }
-    assert project_loads == [str(source)]
     assert opened == closed
 
 
 @pytest.mark.asyncio
 async def test_type_info_uses_completion_members_and_restores_document(
     tool_project: Path,
-    harness: tuple[
-        FakeLanguageClient, list[str], list[str], list[str | None], list[str]
-    ],
+    harness: tuple[FakeLanguageClient, list[str], list[str], list[str | None]],
 ):
-    fake, opened, closed, _ensure_calls, project_loads = harness
+    fake, opened, closed, _ensure_calls = harness
     source = tool_project / "src" / "main.ts"
     type_file = tool_project / "src" / "types.ts"
     source.write_text("const user = makeUser();\nuser;\n", encoding="utf-8")
@@ -363,9 +336,11 @@ async def test_type_info_uses_completion_members_and_restores_document(
         "end": {"line": 11, "character": 2},
     }
     fake.responses = {
-        "workspace/executeCommand": {
-            "success": True,
-            "body": {"displayString": "const user: User", "kind": "const"},
+        "textDocument/hover": {
+            "contents": {
+                "kind": "markdown",
+                "value": "```typescript\nconst user: User\n```\n",
+            }
         },
         "textDocument/typeDefinition": {
             "uri": type_file.resolve().as_uri(),
@@ -412,18 +387,14 @@ async def test_type_info_uses_completion_members_and_restores_document(
         {"name": "greet", "signature": "() => string", "documentation": "Greet docs"},
     ]
     assert [call[0] for call in fake.calls] == [
-        "workspace/executeCommand",
+        "textDocument/hover",
         "textDocument/typeDefinition",
         "textDocument/completion",
     ]
     assert fake.calls[0][1] == {
-        "command": "typescript.tsserverRequest",
-        "arguments": [
-            "quickinfo",
-            {"file": str(source), "line": 2, "offset": 2},
-        ],
+        "textDocument": {"uri": source.as_uri()},
+        "position": {"line": 1, "character": 1},
     }
-    assert project_loads == [str(source)]
     changed_texts = [
         params["contentChanges"][0]["text"]
         for method, params in fake.notifications
@@ -440,17 +411,17 @@ async def test_type_info_uses_completion_members_and_restores_document(
 @pytest.mark.asyncio
 async def test_type_info_returns_quickinfo_display_string_and_kind(
     tool_project: Path,
-    harness: tuple[
-        FakeLanguageClient, list[str], list[str], list[str | None], list[str]
-    ],
+    harness: tuple[FakeLanguageClient, list[str], list[str], list[str | None]],
 ):
-    fake, opened, closed, _ensure_calls, project_loads = harness
+    fake, opened, closed, _ensure_calls = harness
     source = tool_project / "src" / "main.ts"
     source.write_text("err;\n", encoding="utf-8")
     fake.responses = {
-        "workspace/executeCommand": {
-            "success": True,
-            "body": {"displayString": "let err: Error", "kind": "let"},
+        "textDocument/hover": {
+            "contents": {
+                "kind": "markdown",
+                "value": "```typescript\nlet err: Error\n```\n",
+            }
         },
         "textDocument/typeDefinition": None,
         "textDocument/completion": {"items": []},
@@ -463,11 +434,10 @@ async def test_type_info_returns_quickinfo_display_string_and_kind(
     assert result_dict["kind"] == "let"
     assert result_dict["fields"] == []
     assert result_dict["methods"]["items"] == []
-    assert fake.calls[0][1]["arguments"] == [
-        "quickinfo",
-        {"file": str(source), "line": 1, "offset": 2},
-    ]
-    assert project_loads == [str(source)]
+    assert fake.calls[0][1] == {
+        "textDocument": {"uri": source.as_uri()},
+        "position": {"line": 0, "character": 1},
+    }
     assert opened == [source.as_uri()]
     assert closed == opened
 
@@ -476,19 +446,19 @@ async def test_type_info_returns_quickinfo_display_string_and_kind(
 async def test_type_info_returns_external_source_without_opening_it(
     tool_project: Path,
     tmp_path: Path,
-    harness: tuple[
-        FakeLanguageClient, list[str], list[str], list[str | None], list[str]
-    ],
+    harness: tuple[FakeLanguageClient, list[str], list[str], list[str | None]],
 ):
-    fake, opened, closed, _ensure_calls, project_loads = harness
+    fake, opened, closed, _ensure_calls = harness
     source = tool_project / "src" / "main.ts"
     external = tmp_path / "external.ts"
     source.write_text("user;\n", encoding="utf-8")
     external.write_text("export interface External {}\n", encoding="utf-8")
     fake.responses = {
-        "workspace/executeCommand": {
-            "success": True,
-            "body": {"displayString": "const user: External", "kind": "const"},
+        "textDocument/hover": {
+            "contents": {
+                "kind": "markdown",
+                "value": "```typescript\nconst user: External\n```\n",
+            }
         },
         "textDocument/typeDefinition": {"uri": external.as_uri(), "range": {}},
         "textDocument/completion": {"items": []},
@@ -500,11 +470,10 @@ async def test_type_info_returns_external_source_without_opening_it(
     assert result_dict["displayString"] == "const user: External"
     assert result_dict["sourceLocation"] == {"uri": external.as_uri()}
     assert [call[0] for call in fake.calls] == [
-        "workspace/executeCommand",
+        "textDocument/hover",
         "textDocument/typeDefinition",
         "textDocument/completion",
     ]
-    assert project_loads == [str(source)]
     assert opened == [source.as_uri()]
     assert closed == opened
 
@@ -512,15 +481,13 @@ async def test_type_info_returns_external_source_without_opening_it(
 @pytest.mark.asyncio
 async def test_type_info_skips_completion_when_identifier_is_not_safe(
     tool_project: Path,
-    harness: tuple[
-        FakeLanguageClient, list[str], list[str], list[str | None], list[str]
-    ],
+    harness: tuple[FakeLanguageClient, list[str], list[str], list[str | None]],
 ):
-    fake, _opened, _closed, _ensure_calls, project_loads = harness
+    fake, _opened, _closed, _ensure_calls = harness
     source = tool_project / "src" / "main.ts"
     source.write_text(";\n", encoding="utf-8")
     fake.responses = {
-        "workspace/executeCommand": {"success": False},
+        "textDocument/hover": None,
         "textDocument/typeDefinition": None,
         "textDocument/completion": AssertionError("completion should not be requested"),
     }
@@ -532,8 +499,7 @@ async def test_type_info_skips_completion_when_identifier_is_not_safe(
     assert result_dict["fields"] == []
     assert result_dict["methods"]["items"] == []
     assert [call[0] for call in fake.calls] == [
-        "workspace/executeCommand",
+        "textDocument/hover",
         "textDocument/typeDefinition",
     ]
-    assert project_loads == [str(source)]
     assert fake.notifications == []

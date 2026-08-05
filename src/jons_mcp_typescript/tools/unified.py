@@ -11,15 +11,13 @@ from fastmcp import Context
 
 from ..schemas import CheckAllResult, FixAllResult
 from ..server import (
-    clear_diagnostics_for_uri,
     close_file,
-    ensure_vtsls_indexed,
+    ensure_language_server_ready,
+    fetch_diagnostics,
     get_daemon,
     mcp,
     open_file,
-    register_diagnostics_event,
     resolve_project_file,
-    wait_for_diagnostics,
 )
 from ..utils import count_eslint_messages, lsp_result_to_public
 
@@ -70,23 +68,18 @@ async def check_all(
         task_names.append("eslint")
 
     if include_typescript:
-        # For TypeScript, ensure vtsls is initialized and file is open
+        # For TypeScript, ensure the language server is up and the file is open
         try:
-            client = await ensure_vtsls_indexed(file_path)
+            client = await ensure_language_server_ready(file_path)
             file_uri = project_file.uri
 
             try:
-                # Clear cached diagnostics and register event BEFORE opening file
-                clear_diagnostics_for_uri(file_uri)
-                register_diagnostics_event(file_uri)
-
                 # Open/sync file with fresh content from disk
                 await open_file(client, project_file.path, file_uri)
 
-                # Wait for diagnostics to arrive via event (with timeout)
-                ts_diags = await wait_for_diagnostics(file_uri)
+                ts_diags = await fetch_diagnostics(client, file_uri)
             finally:
-                # Close file so vtsls reads from disk next time
+                # Close file so the server reads from disk next time
                 await close_file(client, file_uri)
 
             checks["typescript"] = {

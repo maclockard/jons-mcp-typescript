@@ -47,7 +47,7 @@ jobs:
       - name: Install Node dependencies
         run: |
           npm ci --prefix src/jons_mcp_typescript/daemon
-          npm install -g @vtsls/language-server
+          npm install -g typescript@^7
 
       - name: Install Python dependencies
         run: uv sync --group dev

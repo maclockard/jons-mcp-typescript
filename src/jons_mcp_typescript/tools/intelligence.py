@@ -14,19 +14,14 @@ from ..schemas import (
     RenamePreviewResult,
 )
 from ..server import (
-    clear_diagnostics_for_uri,
     close_file,
-    current_diagnostics,
     document_states,
-    ensure_project_loaded,
-    ensure_vtsls_indexed,
+    ensure_language_server_ready,
+    fetch_diagnostics,
     get_daemon,
     mcp,
     open_file,
-    pending_diagnostics_events,
-    register_diagnostics_event,
     resolve_project_file,
-    wait_for_diagnostics,
 )
 from ..utils import (
     apply_pagination,
@@ -53,21 +48,16 @@ async def diagnostics(
     Returns: DiagnosticsResult with one-based diagnostic ranges.
     """
     project_file = resolve_project_file(file_path)
-    client = await ensure_vtsls_indexed(file_path)
+    client = await ensure_language_server_ready(file_path)
     file_uri = project_file.uri
 
     try:
-        # Clear cached diagnostics and register event BEFORE opening file
-        clear_diagnostics_for_uri(file_uri)
-        register_diagnostics_event(file_uri)
-
         # Open/sync file with fresh content from disk
         await open_file(client, project_file.path, file_uri)
 
-        # Wait for diagnostics to arrive via event (with timeout)
-        all_diagnostics = await wait_for_diagnostics(file_uri)
+        all_diagnostics = await fetch_diagnostics(client, file_uri)
     finally:
-        # Close file so vtsls reads from disk next time
+        # Close file so the server reads from disk next time
         await close_file(client, file_uri)
 
     if not all_diagnostics:
@@ -96,11 +86,9 @@ async def preview_rename(
 ) -> RenamePreviewResult | RenamePreviewError:
     """Preview a symbol rename across the project without writing files.
 
-    Results come from the TypeScript project scope vtsls has loaded for the
-    probe file. In monorepos without a root solution tsconfig, the preview may
-    not include callers in sibling or downstream packages.
-    TypeScript project loading is lazy; if vtsls is still loading a newly
-    probed project, a transient project-loading error can usually be retried.
+    Results come from the TypeScript project scope the language server has
+    loaded for the probe file. In monorepos without a root solution tsconfig,
+    the preview may not include callers in sibling or downstream packages.
 
     Returns a normalized preview with:
     - edits: Flat list of file edits to apply
@@ -120,15 +108,13 @@ async def preview_rename(
     Returns: RenamePreviewResult, or RenamePreviewError.
     """
     project_file = resolve_project_file(file_path)
-    client = await ensure_vtsls_indexed(file_path)
+    client = await ensure_language_server_ready(file_path)
 
     file_uri = project_file.uri
     position = public_position_to_lsp(line, character)
     await open_file(client, project_file.path, file_uri)
 
     try:
-        await ensure_project_loaded(client, project_file.path)
-
         # Optional: Validate rename is possible
         try:
             prepare_result = await client.request(
@@ -245,15 +231,12 @@ async def restart_server(ctx: Context | None = None) -> str:
 
     Returns: Status message
     """
-    client = server_state.vtsls
+    client = server_state.language_server
     if not client:
         return "Error: TypeScript server not running"
 
     # Clear all cached state
-    current_diagnostics.clear()
     document_states.clear()
-    pending_diagnostics_events.clear()
-    server_state.clear_project_load_cache()
 
     # Restart the language server and daemon.
     await client.restart()

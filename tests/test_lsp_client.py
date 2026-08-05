@@ -7,8 +7,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from jons_mcp_typescript.exceptions import LSPRequestError
-from jons_mcp_typescript.lsp_client import ProcessWatchdog, VtslsClient
+from jons_mcp_typescript import lsp_client
+from jons_mcp_typescript.exceptions import (
+    LanguageServerNotFoundError,
+    LSPRequestError,
+)
+from jons_mcp_typescript.lsp_client import ProcessWatchdog, TsgoClient
 
 
 class TestProcessWatchdog:
@@ -37,11 +41,11 @@ class TestProcessWatchdog:
         assert watchdog._stopped is True
 
     @pytest.mark.asyncio
-    async def test_monitor_process_alive(self, mock_vtsls_process: MagicMock):
+    async def test_monitor_process_alive(self, mock_server_process: MagicMock):
         """Test monitoring a running process."""
         watchdog = ProcessWatchdog(max_restarts=3, restart_delay=0.1)
-        mock_vtsls_process.poll = MagicMock(return_value=None)
-        restart_fn = AsyncMock(return_value=mock_vtsls_process)
+        mock_server_process.poll = MagicMock(return_value=None)
+        restart_fn = AsyncMock(return_value=mock_server_process)
 
         # Stop the watchdog after a short time
         async def stop_after_delay():
@@ -50,17 +54,17 @@ class TestProcessWatchdog:
 
         asyncio.create_task(stop_after_delay())
 
-        result = await watchdog.monitor(mock_vtsls_process, restart_fn)
-        assert result == mock_vtsls_process
+        result = await watchdog.monitor(mock_server_process, restart_fn)
+        assert result == mock_server_process
         assert restart_fn.call_count == 0  # Process was alive
 
     @pytest.mark.asyncio
-    async def test_monitor_process_crash_and_restart(self, mock_vtsls_process: MagicMock):
+    async def test_monitor_process_crash_and_restart(self, mock_server_process: MagicMock):
         """Test watchdog restarts a crashed process and returns the replacement."""
         watchdog = ProcessWatchdog(max_restarts=1, restart_delay=0.01)
         restarted_process = MagicMock()
-        mock_vtsls_process.poll = MagicMock(return_value=1)
-        mock_vtsls_process.returncode = 1
+        mock_server_process.poll = MagicMock(return_value=1)
+        mock_server_process.returncode = 1
         restarted_process.poll = MagicMock(return_value=None)
 
         async def restart() -> MagicMock:
@@ -68,35 +72,35 @@ class TestProcessWatchdog:
             return restarted_process
 
         with patch("asyncio.sleep", new_callable=AsyncMock):
-            result = await watchdog.monitor(mock_vtsls_process, restart)
+            result = await watchdog.monitor(mock_server_process, restart)
 
         assert result == restarted_process
         assert watchdog.restart_count == 1
 
     @pytest.mark.asyncio
-    async def test_monitor_max_restarts_exceeded(self, mock_vtsls_process: MagicMock):
+    async def test_monitor_max_restarts_exceeded(self, mock_server_process: MagicMock):
         """Test ProcessCrashError when max restarts exceeded."""
         from jons_mcp_typescript.exceptions import ProcessCrashError
 
         watchdog = ProcessWatchdog(max_restarts=1, restart_delay=0.01)
-        mock_vtsls_process.poll = MagicMock(return_value=1)  # Always crashed
-        mock_vtsls_process.returncode = 1
+        mock_server_process.poll = MagicMock(return_value=1)  # Always crashed
+        mock_server_process.returncode = 1
         restart_fn = AsyncMock(side_effect=ProcessCrashError("Simulated crash"))
 
         with pytest.raises(ProcessCrashError):
-            await watchdog.monitor(mock_vtsls_process, restart_fn)
+            await watchdog.monitor(mock_server_process, restart_fn)
 
 
-class TestVtslsClientInitialization:
-    """Test suite for VtslsClient initialization."""
+class TestTsgoClientInitialization:
+    """Test suite for TsgoClient initialization."""
 
     def test_initialization_with_defaults(self, temp_project: Path):
-        """Test VtslsClient initialization with default values."""
-        with patch.object(VtslsClient, "_find_vtsls", return_value="vtsls"):
-            client = VtslsClient(temp_project)
+        """Test TsgoClient initialization with default values."""
+        with patch.object(TsgoClient, "_find_server_command", return_value="tsgo"):
+            client = TsgoClient(temp_project)
             assert client.project_root == temp_project
             assert client.config == {}
-            assert client.vtsls_path == "vtsls"
+            assert client.server_command == "tsgo"
             assert client.process is None
             assert client.request_id == 0
             assert client.pending_requests == {}
@@ -104,76 +108,109 @@ class TestVtslsClientInitialization:
             assert client._initialized is False
 
     def test_initialization_with_custom_config(self, temp_project: Path):
-        """Test VtslsClient initialization with custom configuration."""
+        """Test TsgoClient initialization with custom configuration."""
         custom_config = {"typescript": {"preferences": {"quotePreference": "double"}}}
-        with patch.object(VtslsClient, "_find_vtsls", return_value="vtsls"):
-            client = VtslsClient(temp_project, config=custom_config)
+        with patch.object(TsgoClient, "_find_server_command", return_value="tsgo"):
+            client = TsgoClient(temp_project, config=custom_config)
             assert client.config == custom_config
 
-    def test_initialization_with_custom_vtsls_path(self, temp_project: Path):
-        """Test VtslsClient initialization with custom vtsls path."""
-        custom_path = "/custom/path/to/vtsls"
-        client = VtslsClient(temp_project, vtsls_path=custom_path)
-        assert client.vtsls_path == custom_path
+    def test_initialization_with_custom_server_command(self, temp_project: Path):
+        """Test TsgoClient initialization with an explicit server command."""
+        custom_path = "/custom/path/to/tsgo"
+        client = TsgoClient(temp_project, server_command=custom_path)
+        assert client.server_command == custom_path
 
     def test_is_initialized_false_by_default(self, temp_project: Path):
         """Test that is_initialized returns False by default."""
-        with patch.object(VtslsClient, "_find_vtsls", return_value="vtsls"):
-            client = VtslsClient(temp_project)
+        with patch.object(TsgoClient, "_find_server_command", return_value="tsgo"):
+            client = TsgoClient(temp_project)
             assert client.is_initialized() is False
 
-    def test_find_vtsls_checks_alternate_npm_global_path(self, temp_project: Path):
-        """Test npm global fallback checks both common install layouts."""
-        npm_prefix = temp_project / "npm-prefix"
-        alt_vtsls = (
-            npm_prefix
-            / "node_modules"
-            / "@vtsls"
-            / "language-server"
-            / "bin"
-            / "vtsls.js"
-        )
-        alt_vtsls.parent.mkdir(parents=True)
-        alt_vtsls.write_text("", encoding="utf-8")
+    def test_find_server_command_prefers_tsgo_path_env(self, temp_project: Path):
+        """Test TSGO_PATH wins and is used without a version probe."""
+        client = TsgoClient.__new__(TsgoClient)
+        client.project_root = temp_project
 
-        client = VtslsClient.__new__(VtslsClient)
+        with (
+            patch.dict("os.environ", {"TSGO_PATH": "/custom/tsgo"}, clear=True),
+            patch.object(lsp_client, "_probe_typescript_major") as probe,
+        ):
+            assert client._find_server_command() == "/custom/tsgo"
+            probe.assert_not_called()
+
+    def test_find_server_command_skips_pre_ts7_candidates(self, temp_project: Path):
+        """Test a TypeScript 6 install is skipped for a TypeScript 7 sibling.
+
+        Monorepos commonly keep an older `typescript` for tooling that needs the
+        classic JS compiler API alongside the native TS 7 build.
+        """
+        legacy = temp_project / "node_modules" / "typescript" / "bin" / "tsc"
+        native = temp_project / "node_modules" / "@typescript" / "native" / "bin" / "tsc"
+        for wrapper in (legacy, native):
+            wrapper.parent.mkdir(parents=True)
+            wrapper.write_text("", encoding="utf-8")
+
+        majors = {str(legacy): 6, str(native): 7}
+
+        def probe(command: str) -> int | None:
+            return majors[command.split(" ", 1)[1]]
+
+        client = TsgoClient.__new__(TsgoClient)
         client.project_root = temp_project
 
         with (
             patch.dict("os.environ", {}, clear=True),
             patch("shutil.which", return_value=None),
-            patch("subprocess.run", return_value=MagicMock(stdout=str(npm_prefix))),
+            patch.object(lsp_client, "_probe_typescript_major", side_effect=probe),
         ):
-            assert client._find_vtsls() == f"node {alt_vtsls}"
+            assert client._find_server_command() == f"node {native}"
 
-    def test_find_vtsls_falls_back_to_project_local_path(self, temp_project: Path):
-        """Test a missing npm-global install does not block local vtsls discovery."""
-        npm_prefix = temp_project / "empty-npm-prefix"
-        npm_prefix.mkdir()
-        local_vtsls = (
-            temp_project
-            / "node_modules"
-            / "@vtsls"
-            / "language-server"
-            / "bin"
-            / "vtsls.js"
-        )
-        local_vtsls.parent.mkdir(parents=True)
-        local_vtsls.write_text("", encoding="utf-8")
+    def test_find_server_command_falls_back_to_path(self, temp_project: Path):
+        """Test discovery uses tsgo from PATH when node_modules has none."""
+        client = TsgoClient.__new__(TsgoClient)
+        client.project_root = temp_project
 
-        client = VtslsClient.__new__(VtslsClient)
+        with (
+            patch.dict("os.environ", {}, clear=True),
+            patch("shutil.which", side_effect=lambda name: "/usr/bin/tsgo" if name == "tsgo" else None),
+            patch.object(lsp_client, "_probe_typescript_major", return_value=7),
+        ):
+            assert client._find_server_command() == "/usr/bin/tsgo"
+
+    def test_find_server_command_raises_when_nothing_usable(self, temp_project: Path):
+        """Test an actionable error when no TypeScript 7+ CLI can be found."""
+        client = TsgoClient.__new__(TsgoClient)
         client.project_root = temp_project
 
         with (
             patch.dict("os.environ", {}, clear=True),
             patch("shutil.which", return_value=None),
-            patch("subprocess.run", return_value=MagicMock(stdout=str(npm_prefix))),
         ):
-            assert client._find_vtsls() == f"node {local_vtsls}"
+            with pytest.raises(LanguageServerNotFoundError, match="No TypeScript 7"):
+                client._find_server_command()
 
 
-class TestVtslsClientMessageHandling:
-    """Test suite for message handling in VtslsClient."""
+class TestProbeTypescriptMajor:
+    """Test suite for the TypeScript version probe used during discovery."""
+
+    def test_returns_major_from_version_output(self):
+        """Test the major version is parsed from `tsc --version` output."""
+        with patch("subprocess.run", return_value=MagicMock(stdout="Version 7.0.2\n")):
+            assert lsp_client._probe_typescript_major("tsc") == 7
+
+    def test_returns_none_when_probe_fails(self):
+        """Test a candidate that cannot be executed is not selected."""
+        with patch("subprocess.run", side_effect=OSError("boom")):
+            assert lsp_client._probe_typescript_major("tsc") is None
+
+    def test_returns_none_when_output_has_no_version(self):
+        """Test unparseable output does not yield a bogus major version."""
+        with patch("subprocess.run", return_value=MagicMock(stdout="not a version")):
+            assert lsp_client._probe_typescript_major("tsc") is None
+
+
+class TestTsgoClientMessageHandling:
+    """Test suite for message handling in TsgoClient."""
 
     @pytest.mark.asyncio
     async def test_request_response_correlation(self):
@@ -182,8 +219,8 @@ class TestVtslsClientMessageHandling:
             project_root = Path(tmpdir)
             (project_root / "package.json").write_text('{"name": "test"}')
 
-            with patch.object(VtslsClient, "_find_vtsls", return_value="vtsls"):
-                client = VtslsClient(project_root)
+            with patch.object(TsgoClient, "_find_server_command", return_value="tsgo"):
+                client = TsgoClient(project_root)
 
                 # Create a mock future for a request
                 request_id = 1
@@ -210,8 +247,8 @@ class TestVtslsClientMessageHandling:
             project_root = Path(tmpdir)
             (project_root / "package.json").write_text('{"name": "test"}')
 
-            with patch.object(VtslsClient, "_find_vtsls", return_value="vtsls"):
-                client = VtslsClient(project_root)
+            with patch.object(TsgoClient, "_find_server_command", return_value="tsgo"):
+                client = TsgoClient(project_root)
 
                 request_id = 1
                 future = asyncio.Future()
@@ -236,8 +273,8 @@ class TestVtslsClientMessageHandling:
             project_root = Path(tmpdir)
             (project_root / "package.json").write_text('{"name": "test"}')
 
-            with patch.object(VtslsClient, "_find_vtsls", return_value="vtsls"):
-                client = VtslsClient(project_root)
+            with patch.object(TsgoClient, "_find_server_command", return_value="tsgo"):
+                client = TsgoClient(project_root)
 
                 # Register a handler
                 handler = AsyncMock()
@@ -260,8 +297,8 @@ class TestVtslsClientMessageHandling:
             project_root = Path(tmpdir)
             (project_root / "package.json").write_text('{"name": "test"}')
 
-            with patch.object(VtslsClient, "_find_vtsls", return_value="vtsls"):
-                client = VtslsClient(project_root)
+            with patch.object(TsgoClient, "_find_server_command", return_value="tsgo"):
+                client = TsgoClient(project_root)
 
                 # Register a synchronous handler
                 handler = MagicMock()
@@ -283,8 +320,8 @@ class TestVtslsClientMessageHandling:
             project_root = Path(tmpdir)
             (project_root / "package.json").write_text('{"name": "test"}')
 
-            with patch.object(VtslsClient, "_find_vtsls", return_value="vtsls"):
-                client = VtslsClient(project_root)
+            with patch.object(TsgoClient, "_find_server_command", return_value="tsgo"):
+                client = TsgoClient(project_root)
 
                 notification_message = {
                     "jsonrpc": "2.0",
@@ -296,8 +333,52 @@ class TestVtslsClientMessageHandling:
                 await client._handle_message(notification_message)
 
 
-class TestVtslsClientTimeout:
-    """Test suite for timeout handling in VtslsClient."""
+class TestTsgoClientMessageShape:
+    """Test suite for the JSON-RPC shape of outgoing messages."""
+
+    @pytest.mark.asyncio
+    async def test_omits_params_when_none(self):
+        """Test methods that take no params send no params member.
+
+        tsgo rejects `shutdown` with `InvalidParams` when handed an empty
+        object, so the key has to be absent rather than `{}`.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            project_root = Path(tmpdir)
+            (project_root / "package.json").write_text('{"name": "test"}')
+
+            with patch.object(TsgoClient, "_find_server_command", return_value="tsgo"):
+                client = TsgoClient(project_root)
+                client.process = MagicMock()
+                sent: list[dict] = []
+
+                async def capture(message: dict) -> None:
+                    sent.append(message)
+
+                with patch.object(client, "_send_message", side_effect=capture):
+                    request = asyncio.create_task(client.request("shutdown"))
+                    await asyncio.sleep(0)
+                    await client.notify("exit")
+                    await client.notify("initialized", {})
+                    request.cancel()
+                    try:
+                        await request
+                    except asyncio.CancelledError:
+                        pass
+
+                assert "params" not in sent[0]
+                assert sent[0]["method"] == "shutdown"
+                assert "params" not in sent[1]
+                assert sent[1]["method"] == "exit"
+                assert sent[2] == {
+                    "jsonrpc": "2.0",
+                    "method": "initialized",
+                    "params": {},
+                }
+
+
+class TestTsgoClientTimeout:
+    """Test suite for timeout handling in TsgoClient."""
 
     @pytest.mark.asyncio
     async def test_request_timeout(self):
@@ -306,8 +387,8 @@ class TestVtslsClientTimeout:
             project_root = Path(tmpdir)
             (project_root / "package.json").write_text('{"name": "test"}')
 
-            with patch.object(VtslsClient, "_find_vtsls", return_value="vtsls"):
-                client = VtslsClient(project_root)
+            with patch.object(TsgoClient, "_find_server_command", return_value="tsgo"):
+                client = TsgoClient(project_root)
                 client.request_timeout = 0.01
 
                 # Mock the process
@@ -329,8 +410,8 @@ class TestVtslsClientTimeout:
             project_root = Path(tmpdir)
             (project_root / "package.json").write_text('{"name": "test"}')
 
-            with patch.object(VtslsClient, "_find_vtsls", return_value="vtsls"):
-                client = VtslsClient(project_root)
+            with patch.object(TsgoClient, "_find_server_command", return_value="tsgo"):
+                client = TsgoClient(project_root)
                 client.request_timeout = 0.01
                 client.process = MagicMock()
                 client.process.stdin = MagicMock()
@@ -352,8 +433,8 @@ class TestVtslsClientTimeout:
             project_root = Path(tmpdir)
             (project_root / "package.json").write_text('{"name": "test"}')
 
-            with patch.object(VtslsClient, "_find_vtsls", return_value="vtsls"):
-                client = VtslsClient(project_root)
+            with patch.object(TsgoClient, "_find_server_command", return_value="tsgo"):
+                client = TsgoClient(project_root)
                 client.request_timeout = 60
                 client.process = MagicMock()
                 client.process.stdin = MagicMock()
@@ -372,18 +453,18 @@ class TestVtslsClientTimeout:
                     assert 0 not in client.pending_requests
 
 
-class TestVtslsClientRestart:
-    """Test suite for vtsls restart cleanup behavior."""
+class TestTsgoClientRestart:
+    """Test suite for language server restart cleanup behavior."""
 
     @pytest.mark.asyncio
     async def test_restart_terminates_old_process_before_starting_new_process(self):
-        """Test restart does not leave the previous vtsls process alive."""
+        """Test restart does not leave the previous server process alive."""
         with tempfile.TemporaryDirectory() as tmpdir:
             project_root = Path(tmpdir)
             (project_root / "package.json").write_text('{"name": "test"}')
 
-            with patch.object(VtslsClient, "_find_vtsls", return_value="vtsls"):
-                client = VtslsClient(project_root)
+            with patch.object(TsgoClient, "_find_server_command", return_value="tsgo"):
+                client = TsgoClient(project_root)
                 old_process = MagicMock()
                 old_process.poll.return_value = None
                 new_process = MagicMock()
@@ -420,7 +501,7 @@ class TestVtslsClientRestart:
                 await client._stop_watchdog_task()
 
 
-class TestVtslsClientWorkspaceConfiguration:
+class TestTsgoClientWorkspaceConfiguration:
     """Test suite for workspace configuration handling."""
 
     @pytest.mark.asyncio
@@ -430,23 +511,21 @@ class TestVtslsClientWorkspaceConfiguration:
             project_root = Path(tmpdir)
             (project_root / "package.json").write_text('{"name": "test"}')
 
-            with patch.object(VtslsClient, "_find_vtsls", return_value="vtsls"):
-                client = VtslsClient(project_root)
+            with patch.object(TsgoClient, "_find_server_command", return_value="tsgo"):
+                client = TsgoClient(project_root)
 
                 params = {
                     "items": [
                         {"section": "typescript"},
                         {"section": "javascript"},
-                        {"section": "vtsls"},
                     ]
                 }
 
                 result = await client._handle_workspace_configuration(params)
 
-                assert len(result) == 3
+                assert len(result) == 2
                 assert "preferences" in result[0]  # TypeScript config
                 assert "preferences" in result[1]  # JavaScript config
-                assert "experimental" in result[2]  # vtsls config
 
     @pytest.mark.asyncio
     async def test_workspace_configuration_with_custom_config(self):
@@ -459,8 +538,8 @@ class TestVtslsClientWorkspaceConfiguration:
                 "typescript": {"customKey": "customValue"}
             }
 
-            with patch.object(VtslsClient, "_find_vtsls", return_value="vtsls"):
-                client = VtslsClient(project_root, config=custom_config)
+            with patch.object(TsgoClient, "_find_server_command", return_value="tsgo"):
+                client = TsgoClient(project_root, config=custom_config)
 
                 params = {"items": [{"section": "typescript"}]}
 

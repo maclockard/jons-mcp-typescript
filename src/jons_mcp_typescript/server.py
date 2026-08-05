@@ -1,6 +1,5 @@
 """FastMCP server for TypeScript development capabilities."""
 
-import asyncio
 import hashlib
 import logging
 import signal
@@ -13,10 +12,9 @@ from typing import Any
 
 from fastmcp import FastMCP
 
-from .constants import DIAGNOSTICS_TIMEOUT
 from .daemon_client import FormatterLinterDaemon
-from .exceptions import DocumentSyncError, ProjectLoadError, VtslsNotInitializedError
-from .lsp_client import VtslsClient
+from .exceptions import DocumentSyncError, LanguageServerNotInitializedError
+from .lsp_client import TsgoClient
 from .utils import resolve_project_path
 
 logger = logging.getLogger(__name__)
@@ -24,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class DocumentState:
-    """Track state of a document opened in vtsls.
+    """Track state of a document opened in the language server.
 
     Used to detect content changes and manage document versions for proper
     LSP synchronization. This enables sending didChange instead of reopening
@@ -61,15 +59,10 @@ def compute_content_hash(content: str) -> str:
 
 
 # Global state
-vtsls: VtslsClient | None = None
+language_server: TsgoClient | None = None
 daemon: FormatterLinterDaemon | None = None
-current_diagnostics: dict[str, list] = {}  # uri -> diagnostics
 document_states: dict[str, DocumentState] = {}  # uri -> document state for version tracking
-pending_diagnostics_events: dict[str, asyncio.Event] = {}  # uri -> event for waiting
 _project_root: Path | None = None
-loaded_project_configs: set[str] = set()
-project_file_configs: dict[str, str] = {}
-PROJECT_INFO_RETRY_DELAYS = (0.25, 0.75)
 
 
 def get_project_root() -> Path:
@@ -92,197 +85,61 @@ def is_project_file_uri(file_uri: str) -> bool:
     return True
 
 
-def handle_diagnostics(params: dict[str, Any]) -> None:
-    """Handle publishDiagnostics notification from vtsls.
+async def fetch_diagnostics(client: TsgoClient, file_uri: str) -> list:
+    """Pull fresh TypeScript diagnostics for an open document.
+
+    tsgo does not push `textDocument/publishDiagnostics` for source files, so
+    diagnostics are requested on demand. The request also blocks until the
+    project containing the document has loaded, which is why no separate
+    project-readiness step is needed.
 
     Args:
-        params: Notification parameters containing URI and diagnostics.
-    """
-    uri = params.get("uri", "")
-    diags = params.get("diagnostics", [])
-    logger.info(f"Received {len(diags)} diagnostics for {uri}")
-
-    # Store diagnostics in global state
-    current_diagnostics[uri] = diags
-
-    # Signal any pending waiters for this URI
-    if uri in pending_diagnostics_events:
-        pending_diagnostics_events[uri].set()
-
-
-def clear_diagnostics_for_uri(uri: str) -> None:
-    """Clear cached diagnostics for a URI before requesting fresh ones.
-
-    Args:
-        uri: The file URI to clear diagnostics for.
-    """
-    if uri in current_diagnostics:
-        del current_diagnostics[uri]
-        logger.debug(f"Cleared cached diagnostics for {uri}")
-
-
-def register_diagnostics_event(uri: str) -> asyncio.Event:
-    """Register an event to wait for diagnostics for a URI.
-
-    Args:
-        uri: The file URI to wait for diagnostics.
+        client: The initialized TsgoClient.
+        file_uri: URI of a document that is currently open.
 
     Returns:
-        An asyncio.Event that will be set when diagnostics arrive.
+        List of LSP diagnostics for the document.
     """
-    event = asyncio.Event()
-    pending_diagnostics_events[uri] = event
-    return event
+    result = await client.request(
+        "textDocument/diagnostic",
+        {"textDocument": {"uri": file_uri}},
+    )
+
+    if not isinstance(result, dict):
+        return []
+
+    # Only "full" reports carry items; "unchanged" is a no-op here because this
+    # client never sends a previousResultId.
+    items = result.get("items")
+    if not isinstance(items, list):
+        return []
+
+    logger.info(f"Received {len(items)} diagnostics for {file_uri}")
+    return items
 
 
-async def wait_for_diagnostics(uri: str, timeout: float = DIAGNOSTICS_TIMEOUT) -> list:
-    """Wait for diagnostics to arrive for a URI.
-
-    Args:
-        uri: The file URI to wait for diagnostics.
-        timeout: Maximum time to wait in seconds.
-
-    Returns:
-        List of diagnostics, or empty list if timeout or no diagnostics.
-    """
-    event = pending_diagnostics_events.get(uri)
-    if not event:
-        # No event registered - return cached or empty
-        return current_diagnostics.get(uri, [])
-
-    try:
-        await asyncio.wait_for(event.wait(), timeout=timeout)
-        logger.debug(f"Received diagnostics event for {uri}")
-    except asyncio.TimeoutError:
-        logger.warning(f"Timeout waiting for diagnostics for {uri}")
-    finally:
-        # Clean up the event
-        pending_diagnostics_events.pop(uri, None)
-
-    return current_diagnostics.get(uri, [])
-
-
-async def ensure_vtsls_indexed(file_path: str | None = None) -> VtslsClient:
-    """Ensure vtsls is initialized and return the client.
+async def ensure_language_server_ready(file_path: str | None = None) -> TsgoClient:
+    """Ensure the language server is initialized and return the client.
 
     Args:
         file_path: Optional file path for better error messages.
 
     Returns:
-        The initialized VtslsClient.
+        The initialized TsgoClient.
 
     Raises:
-        VtslsNotInitializedError: If vtsls is not initialized or still initializing.
+        LanguageServerNotInitializedError: If the server is not initialized or
+            is still initializing.
     """
-    if not vtsls:
-        raise VtslsNotInitializedError("vtsls is not initialized")
-    if not vtsls.is_initialized():
-        raise VtslsNotInitializedError("vtsls is still initializing")
-    return vtsls
-
-
-def clear_project_load_cache() -> None:
-    """Clear cached TypeScript project graph readiness state."""
-    loaded_project_configs.clear()
-    project_file_configs.clear()
-
-
-async def ensure_project_loaded(client: VtslsClient, file_path: str | Path) -> str:
-    """Ask tsserver to load the configured project containing file_path.
-
-    vtsls can answer project-wide requests before tsserver has fully loaded the
-    relevant configured project. A raw projectInfo request with file names forces
-    tsserver to build the project graph for that configured project. In
-    monorepos, this still only covers the project scope TypeScript can see for
-    the opened file.
-
-    Args:
-        client: The initialized VtslsClient.
-        file_path: Absolute path to an already opened/synced source file.
-
-    Returns:
-        The TypeScript config key for the project containing file_path.
-
-    Raises:
-        ProjectLoadError: If tsserver cannot report a usable project graph.
-    """
-    path = Path(file_path).expanduser().resolve(strict=True)
-    path_key = str(path)
-    cached_config = project_file_configs.get(path_key)
-    if cached_config and cached_config in loaded_project_configs:
-        return cached_config
-
-    last_error: ProjectLoadError | None = None
-    for attempt in range(len(PROJECT_INFO_RETRY_DELAYS) + 1):
-        try:
-            response = await client.request(
-                "workspace/executeCommand",
-                {
-                    "command": "typescript.tsserverRequest",
-                    "arguments": [
-                        "projectInfo",
-                        {"file": path_key, "needFileNameList": True},
-                    ],
-                },
-            )
-        except Exception as exc:
-            last_error = ProjectLoadError(
-                f"Failed to load TypeScript project for {path_key}: {exc}"
-            )
-        else:
-            try:
-                body = _project_info_body(response, path_key)
-                break
-            except ProjectLoadError as exc:
-                last_error = exc
-                if "language service disabled" in str(exc):
-                    raise
-
-        if attempt < len(PROJECT_INFO_RETRY_DELAYS):
-            await asyncio.sleep(PROJECT_INFO_RETRY_DELAYS[attempt])
-    else:
-        detail = str(last_error) if last_error else "unknown projectInfo failure"
-        raise ProjectLoadError(
-            f"{detail}; vtsls may still be loading this TypeScript project, "
-            "retry the tool shortly"
+    if not language_server:
+        raise LanguageServerNotInitializedError(
+            "TypeScript language server is not initialized"
         )
-
-    config_file = body.get("configFileName")
-    config_key = str(config_file) if config_file else f"inferred:{path_key}"
-    loaded_project_configs.add(config_key)
-    project_file_configs[path_key] = config_key
-
-    file_names = body.get("fileNames", [])
-    if isinstance(file_names, list):
-        for file_name in file_names:
-            if isinstance(file_name, str):
-                project_file_configs.setdefault(
-                    str(Path(file_name).resolve(strict=False)),
-                    config_key,
-                )
-
-    return config_key
-
-
-def _project_info_body(response: Any, path_key: str) -> dict[str, Any]:
-    """Return a valid projectInfo body or raise ProjectLoadError."""
-    if not isinstance(response, dict) or response.get("success") is not True:
-        raise ProjectLoadError(
-            f"Failed to load TypeScript project for {path_key}: invalid projectInfo response"
+    if not language_server.is_initialized():
+        raise LanguageServerNotInitializedError(
+            "TypeScript language server is still initializing"
         )
-
-    body = response.get("body")
-    if not isinstance(body, dict):
-        raise ProjectLoadError(
-            f"Failed to load TypeScript project for {path_key}: missing projectInfo body"
-        )
-
-    if body.get("languageServiceDisabled"):
-        raise ProjectLoadError(
-            f"Failed to load TypeScript project for {path_key}: language service disabled"
-        )
-
-    return body
+    return language_server
 
 
 def get_daemon() -> FormatterLinterDaemon:
@@ -299,22 +156,22 @@ def get_daemon() -> FormatterLinterDaemon:
     return daemon
 
 
-async def open_file(client: VtslsClient, file_path: str | Path, file_uri: str) -> None:
-    """Open or sync a file in vtsls with current disk content.
+async def open_file(client: TsgoClient, file_path: str | Path, file_uri: str) -> None:
+    """Open or sync a file in the language server with current disk content.
 
-    Uses version tracking to properly notify vtsls of changes:
+    Uses version tracking to properly notify the language server of changes:
     - If file is new: sends textDocument/didOpen with version 1
     - If file is open and content changed: sends textDocument/didChange with incremented version
     - If file is open and content unchanged: no notification needed
     - If file was closed but we have state: sends didOpen with incremented version
 
     Args:
-        client: The VtslsClient instance.
+        client: The TsgoClient instance.
         file_path: Absolute path to the file.
         file_uri: URI of the file (file://<path>).
 
     Raises:
-        DocumentSyncError: If the file cannot be read or synced with vtsls.
+        DocumentSyncError: If the file cannot be read or synced with the server.
     """
     try:
         path = Path(file_path)
@@ -352,7 +209,7 @@ async def open_file(client: VtslsClient, file_path: str | Path, file_uri: str) -
                 is_open=True,
                 open_count=1,
             )
-            logger.debug(f"Opened new file in vtsls: {file_path} (v{version})")
+            logger.debug(f"Opened new file: {file_path} (v{version})")
 
         elif state.is_open:
             # File is already open - check if content changed
@@ -372,7 +229,7 @@ async def open_file(client: VtslsClient, file_path: str | Path, file_uri: str) -
                     is_open=True,
                     open_count=state.open_count + 1,
                 )
-                logger.debug(f"Synced changed file in vtsls: {file_path} (v{version})")
+                logger.debug(f"Synced changed file: {file_path} (v{version})")
             else:
                 # Content unchanged - no notification needed
                 document_states[file_uri] = DocumentState(
@@ -408,7 +265,7 @@ async def open_file(client: VtslsClient, file_path: str | Path, file_uri: str) -
                 is_open=True,
                 open_count=1,
             )
-            logger.debug(f"Reopened file in vtsls: {file_path} (v{version})")
+            logger.debug(f"Reopened file: {file_path} (v{version})")
 
     except Exception as e:
         logger.error(f"Failed to open file {file_path}: {e}")
@@ -418,7 +275,7 @@ async def open_file(client: VtslsClient, file_path: str | Path, file_uri: str) -
 
 
 async def sync_open_file_content(
-    client: VtslsClient, file_uri: str, content: str
+    client: TsgoClient, file_uri: str, content: str
 ) -> int:
     """Sync replacement content for an open document and return its version."""
     state = document_states.get(file_uri)
@@ -439,20 +296,20 @@ async def sync_open_file_content(
     return version
 
 
-async def close_file(client: VtslsClient, file_uri: str) -> None:
-    """Close a file in vtsls.
+async def close_file(client: TsgoClient, file_uri: str) -> None:
+    """Close a file in the language server.
 
     Sends textDocument/didClose and updates document state tracking.
     Keeps version and content_hash for detecting changes on next open.
 
     Args:
-        client: The VtslsClient instance.
+        client: The TsgoClient instance.
         file_uri: URI of the file (file://<path>).
     """
     try:
         state = document_states.get(file_uri)
         if not state or not state.is_open:
-            logger.debug(f"File already closed in vtsls: {file_uri}")
+            logger.debug(f"File already closed: {file_uri}")
             return
 
         next_open_count = max(state.open_count - 1, 0)
@@ -481,7 +338,7 @@ async def close_file(client: VtslsClient, file_uri: str) -> None:
             is_open=False,
             open_count=0,
         )
-        logger.debug(f"Closed file in vtsls: {file_uri}")
+        logger.debug(f"Closed file: {file_uri}")
     except Exception as e:
         logger.warning(f"Failed to close file {file_uri}: {e}")
 
@@ -491,8 +348,7 @@ async def lifespan(mcp: FastMCP) -> AsyncIterator[None]:
     """Lifespan context manager for the MCP server.
 
     Handles:
-    - Starting VtslsClient and FormatterLinterDaemon
-    - Registering publishDiagnostics notification handler
+    - Starting TsgoClient and FormatterLinterDaemon
     - Starting watchdog monitoring tasks
     - Yielding for server operation
     - Graceful shutdown on exit
@@ -503,22 +359,15 @@ async def lifespan(mcp: FastMCP) -> AsyncIterator[None]:
     Yields:
         None during server operation.
     """
-    global vtsls, daemon
+    global language_server, daemon
 
     # Get project root from global state or use current directory
     project_root = get_project_root()
     logger.info(f"Starting MCP server for project: {project_root}")
-    clear_project_load_cache()
 
     try:
-        # Initialize vtsls client
-        vtsls = VtslsClient(project_root)
-
-        # Register diagnostics notification handler
-        vtsls.on_notification("textDocument/publishDiagnostics", handle_diagnostics)
-
-        # Start the vtsls client
-        await vtsls.start()
+        language_server = TsgoClient(project_root)
+        await language_server.start()
 
         # Start daemon for formatting and linting
         daemon = FormatterLinterDaemon.create(project_root)
@@ -539,18 +388,20 @@ async def lifespan(mcp: FastMCP) -> AsyncIterator[None]:
             await daemon.shutdown()
             daemon = None
 
-        # Then shutdown vtsls
-        if vtsls:
-            await vtsls.shutdown()
-            vtsls = None
+        # Then shutdown the language server
+        if language_server:
+            await language_server.shutdown()
+            language_server = None
 
-        clear_project_load_cache()
         logger.info("MCP server shutdown complete")
 
 
 # Server instructions for MCP clients
 SERVER_INSTRUCTIONS = """
-MCP server providing TypeScript development capabilities via vtsls, Prettier, ESLint, and oxlint.
+MCP server providing TypeScript development capabilities via tsgo (the native
+TypeScript language server), Prettier, ESLint, and oxlint. Type information and
+diagnostics come from the project's own TypeScript 7+ install, so they match
+what `tsc` reports.
 
 ## Recommended Workflow
 Use `check_all` as the default single-file quality check: it combines
@@ -567,15 +418,13 @@ one file.
 range, and `newText` values, plus `totalEdits`. It does not write files, so it
 is safe to call before deciding whether to apply edits. In monorepos, semantic
 tools such as `references`, `implementation`, and `preview_rename` are limited
-to the TypeScript project scope vtsls can see for the probe file. They may
-under-report sibling or downstream packages unless the repository has a root
-solution tsconfig or another setup that makes those files visible to vtsls.
-TypeScript project loading is lazy; if a first call for a file reports that the
-project cannot be loaded yet, retry the same tool shortly.
+to the TypeScript project scope the language server can see for the probe file.
+They may under-report sibling or downstream packages unless the repository has a
+root solution tsconfig or another setup that makes those files visible.
 
 Use `symbol_info` for quick hover-style signature/type text and docs at a
-position. Use `type_info_of_reference` when you need structured TypeScript
-quickinfo plus the fields and methods available on a value reference at that
+position. Use `type_info_of_reference` when you need a TypeScript display
+string plus the fields and methods available on a value reference at that
 position.
 
 ## Position Inputs And Results
@@ -626,7 +475,7 @@ def run_server() -> None:
 
     # Parse command-line arguments
     parser = argparse.ArgumentParser(
-        description="MCP server for TypeScript development via vtsls, Prettier, ESLint, and oxlint"
+        description="MCP server for TypeScript development via tsgo, Prettier, ESLint, and oxlint"
     )
     parser.add_argument(
         "project_path",

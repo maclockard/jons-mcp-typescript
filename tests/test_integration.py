@@ -1,11 +1,11 @@
 """Integration tests for the TypeScript MCP server.
 
 These tests exercise the full workflow with real TypeScript projects,
-including vtsls, Prettier, ESLint, and oxlint integration.
+including tsgo, Prettier, ESLint, and oxlint integration.
 
 Tests require:
 - Node.js installed
-- vtsls installed (npm install -g @vtsls/language-server)
+- TypeScript 7 or newer installed (npm install -g typescript@^7)
 - Prettier installed in the target project
 - ESLint or oxlint installed in the target project
 
@@ -23,23 +23,21 @@ from pathlib import Path
 
 import pytest
 
+from jons_mcp_typescript import lsp_client
 from jons_mcp_typescript import server as server_state
+from jons_mcp_typescript.constants import MIN_TYPESCRIPT_MAJOR
 from jons_mcp_typescript.daemon_client import FormatterLinterDaemon
 from jons_mcp_typescript.exceptions import (
     DaemonError,
-    VtslsNotFoundError,
+    LanguageServerNotFoundError,
 )
-from jons_mcp_typescript.lsp_client import VtslsClient
+from jons_mcp_typescript.lsp_client import TsgoClient
 from jons_mcp_typescript.server import (
-    clear_diagnostics_for_uri,
     close_file,
     compute_content_hash,
-    current_diagnostics,
     document_states,
+    fetch_diagnostics,
     open_file,
-    pending_diagnostics_events,
-    register_diagnostics_event,
-    wait_for_diagnostics,
 )
 from jons_mcp_typescript.tools import intelligence, language
 
@@ -59,48 +57,19 @@ def is_node_available() -> bool:
         return False
 
 
-def is_vtsls_available() -> bool:
-    """Check if vtsls is available."""
-    try:
-        # Check environment variable
-        if os.environ.get("VTSLS_PATH"):
-            return Path(os.environ["VTSLS_PATH"]).exists()
+def is_language_server_available() -> bool:
+    """Check if a TypeScript CLI new enough to serve LSP is available."""
+    if os.environ.get("TSGO_PATH"):
+        return True
 
-        # Check PATH
-        if shutil.which("vtsls"):
+    for binary in ("tsgo", "tsc"):
+        path = shutil.which(binary)
+        if path is None:
+            continue
+        major = lsp_client._probe_typescript_major(path)
+        if major is not None and major >= MIN_TYPESCRIPT_MAJOR:
             return True
-
-        # Check npm global installation
-        result = subprocess.run(
-            ["npm", "prefix", "-g"], capture_output=True, text=True, timeout=10
-        )
-        if result.returncode == 0:
-            npm_prefix = result.stdout.strip()
-            vtsls_path = (
-                Path(npm_prefix)
-                / "lib"
-                / "node_modules"
-                / "@vtsls"
-                / "language-server"
-                / "bin"
-                / "vtsls.js"
-            )
-            if vtsls_path.exists():
-                return True
-
-            # Also check without 'lib'
-            vtsls_path = (
-                Path(npm_prefix)
-                / "node_modules"
-                / "@vtsls"
-                / "language-server"
-                / "bin"
-                / "vtsls.js"
-            )
-            return vtsls_path.exists()
-        return False
-    except Exception:
-        return False
+    return False
 
 
 def is_prettier_available() -> bool:
@@ -122,7 +91,7 @@ def is_oxlint_available() -> bool:
 
 
 NODE_AVAILABLE = is_node_available()
-VTSLS_AVAILABLE = is_vtsls_available()
+LANGUAGE_SERVER_AVAILABLE = is_language_server_available()
 PRETTIER_AVAILABLE = is_prettier_available()
 ESLINT_AVAILABLE = is_eslint_available()
 OXLINT_AVAILABLE = is_oxlint_available()
@@ -980,18 +949,20 @@ console.log(value);
 
 
 # =============================================================================
-# VtslsClient Integration Tests
+# TsgoClient Integration Tests
 # =============================================================================
 
 
-@pytest.mark.skipif(not VTSLS_AVAILABLE, reason="vtsls not available")
-class TestVtslsIntegration:
-    """Integration tests for VtslsClient with real vtsls."""
+@pytest.mark.skipif(
+    not LANGUAGE_SERVER_AVAILABLE, reason="TypeScript 7+ language server not available"
+)
+class TestLanguageServerIntegration:
+    """Integration tests for TsgoClient against a real tsgo process."""
 
     @pytest.mark.asyncio
-    async def test_vtsls_start_and_initialize(self, simple_ts_project: Path):
-        """Test that vtsls starts and initializes."""
-        client = VtslsClient(simple_ts_project)
+    async def test_start_and_initialize(self, simple_ts_project: Path):
+        """Test that the language server starts and initializes."""
+        client = TsgoClient(simple_ts_project)
 
         try:
             await client.start()
@@ -1000,9 +971,9 @@ class TestVtslsIntegration:
             await client.shutdown()
 
     @pytest.mark.asyncio
-    async def test_vtsls_document_open(self, simple_ts_project: Path):
-        """Test opening a document in vtsls."""
-        client = VtslsClient(simple_ts_project)
+    async def test_document_open(self, simple_ts_project: Path):
+        """Test opening a document in the language server."""
+        client = TsgoClient(simple_ts_project)
 
         try:
             await client.start()
@@ -1024,16 +995,16 @@ class TestVtslsIntegration:
                 },
             )
 
-            # Give vtsls time to process
+            # Give the server time to process
             await asyncio.sleep(1.0)
 
         finally:
             await client.shutdown()
 
     @pytest.mark.asyncio
-    async def test_vtsls_hover(self, simple_ts_project: Path):
+    async def test_hover(self, simple_ts_project: Path):
         """Test hover request for type information."""
-        client = VtslsClient(simple_ts_project)
+        client = TsgoClient(simple_ts_project)
 
         try:
             await client.start()
@@ -1075,9 +1046,9 @@ class TestVtslsIntegration:
             await client.shutdown()
 
     @pytest.mark.asyncio
-    async def test_vtsls_document_symbols(self, simple_ts_project: Path):
+    async def test_document_symbols(self, simple_ts_project: Path):
         """Test getting document symbols."""
-        client = VtslsClient(simple_ts_project)
+        client = TsgoClient(simple_ts_project)
 
         try:
             await client.start()
@@ -1117,9 +1088,9 @@ class TestVtslsIntegration:
             await client.shutdown()
 
     @pytest.mark.asyncio
-    async def test_vtsls_definition(self, simple_ts_project: Path):
+    async def test_definition(self, simple_ts_project: Path):
         """Test go-to-definition."""
-        client = VtslsClient(simple_ts_project)
+        client = TsgoClient(simple_ts_project)
 
         try:
             await client.start()
@@ -1177,21 +1148,14 @@ class TestVtslsIntegration:
             await client.shutdown()
 
     @pytest.mark.asyncio
-    async def test_vtsls_diagnostics_notification(self, simple_ts_project: Path):
-        """Test receiving diagnostics for type errors."""
-        client = VtslsClient(simple_ts_project)
-        received_diagnostics = []
-
-        def on_diagnostics(params):
-            received_diagnostics.append(params)
+    async def test_pull_diagnostics_reports_type_errors(
+        self, simple_ts_project: Path
+    ):
+        """Test pulling diagnostics for type errors."""
+        client = TsgoClient(simple_ts_project)
 
         try:
             await client.start()
-
-            # Register handler
-            client.on_notification(
-                "textDocument/publishDiagnostics", on_diagnostics
-            )
 
             # Open index.ts which has a type error
             file_path = simple_ts_project / "src" / "index.ts"
@@ -1210,20 +1174,18 @@ class TestVtslsIntegration:
                 },
             )
 
-            # Wait for diagnostics
-            await asyncio.sleep(3.0)
+            diagnostics = await fetch_diagnostics(client, file_uri)
 
-            # Should have received diagnostics
             # The file has a type error: age: "thirty" (string not assignable to number)
-            assert len(received_diagnostics) > 0
+            assert len(diagnostics) > 0
 
         finally:
             await client.shutdown()
 
     @pytest.mark.asyncio
-    async def test_vtsls_restart(self, simple_ts_project: Path):
-        """Test vtsls restart functionality."""
-        client = VtslsClient(simple_ts_project)
+    async def test_restart(self, simple_ts_project: Path):
+        """Test language server restart functionality."""
+        client = TsgoClient(simple_ts_project)
 
         try:
             await client.start()
@@ -1239,18 +1201,19 @@ class TestVtslsIntegration:
             await client.shutdown()
 
 
-@pytest.mark.skipif(not VTSLS_AVAILABLE, reason="vtsls not available")
+@pytest.mark.skipif(
+    not LANGUAGE_SERVER_AVAILABLE, reason="TypeScript 7+ language server not available"
+)
 class TestProjectGraphReadiness:
-    """Tests that public project-wide tools force tsserver project loading."""
+    """Tests that public project-wide tools see unopened project files."""
 
     @pytest.mark.asyncio
     async def test_project_wide_navigation_loads_unopened_files(
         self, cross_file_ts_project: Path
     ):
-        client = VtslsClient(cross_file_ts_project)
+        client = TsgoClient(cross_file_ts_project)
         server_state._project_root = cross_file_ts_project
-        server_state.vtsls = client
-        server_state.clear_project_load_cache()
+        server_state.language_server = client
         server_state.document_states.clear()
         try:
             await client.start()
@@ -1290,18 +1253,16 @@ class TestProjectGraphReadiness:
         finally:
             await client.shutdown()
             server_state._project_root = None
-            server_state.vtsls = None
+            server_state.language_server = None
             server_state.document_states.clear()
-            server_state.clear_project_load_cache()
 
     @pytest.mark.asyncio
     async def test_preview_rename_includes_unopened_project_files(
         self, cross_file_ts_project: Path
     ):
-        client = VtslsClient(cross_file_ts_project)
+        client = TsgoClient(cross_file_ts_project)
         server_state._project_root = cross_file_ts_project
-        server_state.vtsls = client
-        server_state.clear_project_load_cache()
+        server_state.language_server = client
         server_state.document_states.clear()
         try:
             await client.start()
@@ -1321,9 +1282,8 @@ class TestProjectGraphReadiness:
         finally:
             await client.shutdown()
             server_state._project_root = None
-            server_state.vtsls = None
+            server_state.language_server = None
             server_state.document_states.clear()
-            server_state.clear_project_load_cache()
 
 
 # =============================================================================
@@ -1371,27 +1331,27 @@ class TestErrorScenarios:
             await daemon.shutdown()
 
     @pytest.mark.asyncio
-    async def test_vtsls_not_found(self, simple_ts_project: Path):
-        """Test handling when vtsls is not found."""
+    async def test_language_server_not_found(self, simple_ts_project: Path):
+        """Test handling when no TypeScript 7+ CLI can be found."""
         # Save original environment
-        original_vtsls_path = os.environ.get("VTSLS_PATH")
+        original_tsgo_path = os.environ.get("TSGO_PATH")
         original_path = os.environ.get("PATH")
 
         try:
-            # Set VTSLS_PATH to invalid location and clear PATH to prevent finding vtsls
-            os.environ["VTSLS_PATH"] = "/nonexistent/vtsls"
+            # Clear both discovery sources so no candidate can be resolved.
+            os.environ.pop("TSGO_PATH", None)
             os.environ["PATH"] = "/nonexistent"
 
-            with pytest.raises(VtslsNotFoundError):
-                VtslsClient(simple_ts_project)
-                # _find_vtsls is called in __init__
+            with pytest.raises(LanguageServerNotFoundError):
+                TsgoClient(simple_ts_project)
+                # _find_server_command is called in __init__
 
         finally:
             # Restore environment
-            if original_vtsls_path:
-                os.environ["VTSLS_PATH"] = original_vtsls_path
+            if original_tsgo_path:
+                os.environ["TSGO_PATH"] = original_tsgo_path
             else:
-                os.environ.pop("VTSLS_PATH", None)
+                os.environ.pop("TSGO_PATH", None)
             if original_path:
                 os.environ["PATH"] = original_path
 
@@ -1477,20 +1437,16 @@ export {};
             await daemon.shutdown()
 
     @pytest.mark.asyncio
-    @pytest.mark.skipif(not VTSLS_AVAILABLE, reason="vtsls not available")
-    async def test_vtsls_with_diagnostics_workflow(self, simple_ts_project: Path):
+    @pytest.mark.skipif(
+        not LANGUAGE_SERVER_AVAILABLE,
+        reason="TypeScript 7+ language server not available",
+    )
+    async def test_with_diagnostics_workflow(self, simple_ts_project: Path):
         """Test opening file and receiving type error diagnostics."""
-        client = VtslsClient(simple_ts_project)
-        diagnostics_received = {}
-
-        def on_diagnostics(params):
-            uri = params.get("uri", "")
-            diags = params.get("diagnostics", [])
-            diagnostics_received[uri] = diags
+        client = TsgoClient(simple_ts_project)
 
         try:
             await client.start()
-            client.on_notification("textDocument/publishDiagnostics", on_diagnostics)
 
             # Open file with type error
             file_path = simple_ts_project / "src" / "index.ts"
@@ -1509,14 +1465,9 @@ export {};
                 },
             )
 
-            # Wait for diagnostics
-            await asyncio.sleep(3.0)
+            diags = await fetch_diagnostics(client, file_uri)
 
-            # Should have received diagnostics with type error
-            assert file_uri in diagnostics_received
-            diags = diagnostics_received[file_uri]
-
-            # Note: may vary based on vtsls version
+            # Note: may vary based on TypeScript version
             # Just verify we got some diagnostics
             assert isinstance(diags, list)
 
@@ -1623,7 +1574,9 @@ class TestConcurrentOperations:
 # =============================================================================
 
 
-@pytest.mark.skipif(not VTSLS_AVAILABLE, reason="vtsls not available")
+@pytest.mark.skipif(
+    not LANGUAGE_SERVER_AVAILABLE, reason="TypeScript 7+ language server not available"
+)
 class TestStaleDiagnosticsFix:
     """Integration tests for the stale diagnostics fix.
 
@@ -1634,43 +1587,25 @@ class TestStaleDiagnosticsFix:
     @pytest.fixture(autouse=True)
     def reset_global_state(self):
         """Reset global state before each test."""
-        current_diagnostics.clear()
         document_states.clear()
-        pending_diagnostics_events.clear()
         yield
         # Cleanup after test
-        current_diagnostics.clear()
         document_states.clear()
-        pending_diagnostics_events.clear()
 
     @pytest.mark.asyncio
     async def test_diagnostics_detect_errors_in_fresh_file(self, simple_ts_project: Path):
         """Test that diagnostics correctly detect type errors in a fresh file."""
-        client = VtslsClient(simple_ts_project)
-
-        def on_diagnostics(params):
-            uri = params.get("uri", "")
-            diags = params.get("diagnostics", [])
-            current_diagnostics[uri] = diags
-            if uri in pending_diagnostics_events:
-                pending_diagnostics_events[uri].set()
+        client = TsgoClient(simple_ts_project)
 
         try:
             await client.start()
-            client.on_notification("textDocument/publishDiagnostics", on_diagnostics)
-
             file_path = simple_ts_project / "src" / "index.ts"
             file_uri = f"file://{file_path}"
-
-            # Clear any stale diagnostics and register event
-            clear_diagnostics_for_uri(file_uri)
-            register_diagnostics_event(file_uri)
 
             # Open file
             await open_file(client, str(file_path), file_uri)
 
-            # Wait for diagnostics with timeout
-            diags = await wait_for_diagnostics(file_uri, timeout=5.0)
+            diags = await fetch_diagnostics(client, file_uri)
 
             # Should have diagnostics for the type error (age: "thirty")
             assert len(diags) > 0, "Expected diagnostics for type error"
@@ -1684,27 +1619,16 @@ class TestStaleDiagnosticsFix:
     @pytest.mark.asyncio
     async def test_diagnostics_detect_fix_after_error_corrected(self, simple_ts_project: Path):
         """Test that diagnostics refresh when file error is corrected on disk."""
-        client = VtslsClient(simple_ts_project)
-
-        def on_diagnostics(params):
-            uri = params.get("uri", "")
-            diags = params.get("diagnostics", [])
-            current_diagnostics[uri] = diags
-            if uri in pending_diagnostics_events:
-                pending_diagnostics_events[uri].set()
+        client = TsgoClient(simple_ts_project)
 
         try:
             await client.start()
-            client.on_notification("textDocument/publishDiagnostics", on_diagnostics)
-
             file_path = simple_ts_project / "src" / "index.ts"
             file_uri = f"file://{file_path}"
 
             # First, open file with type error
-            clear_diagnostics_for_uri(file_uri)
-            register_diagnostics_event(file_uri)
             await open_file(client, str(file_path), file_uri)
-            initial_diags = await wait_for_diagnostics(file_uri, timeout=5.0)
+            initial_diags = await fetch_diagnostics(client, file_uri)
 
             # Should have errors initially
             assert len(initial_diags) > 0, "Expected initial diagnostics"
@@ -1716,10 +1640,8 @@ class TestStaleDiagnosticsFix:
             file_path.write_text(fixed_content)
 
             # Open file again - should get fresh diagnostics
-            clear_diagnostics_for_uri(file_uri)
-            register_diagnostics_event(file_uri)
             await open_file(client, str(file_path), file_uri)
-            new_diags = await wait_for_diagnostics(file_uri, timeout=5.0)
+            new_diags = await fetch_diagnostics(client, file_uri)
 
             # Should have no type errors now (or fewer)
             # Note: may have other diagnostics like unused imports
@@ -1735,19 +1657,10 @@ class TestStaleDiagnosticsFix:
     @pytest.mark.asyncio
     async def test_version_increments_on_content_change(self, simple_ts_project: Path):
         """Test that document version increments when content changes."""
-        client = VtslsClient(simple_ts_project)
-
-        def on_diagnostics(params):
-            uri = params.get("uri", "")
-            diags = params.get("diagnostics", [])
-            current_diagnostics[uri] = diags
-            if uri in pending_diagnostics_events:
-                pending_diagnostics_events[uri].set()
+        client = TsgoClient(simple_ts_project)
 
         try:
             await client.start()
-            client.on_notification("textDocument/publishDiagnostics", on_diagnostics)
-
             file_path = simple_ts_project / "src" / "utils.ts"
             file_uri = f"file://{file_path}"
 
@@ -1779,28 +1692,17 @@ class TestStaleDiagnosticsFix:
     @pytest.mark.asyncio
     async def test_multiple_rapid_calls_same_file(self, simple_ts_project: Path):
         """Test that multiple rapid calls to the same file work correctly."""
-        client = VtslsClient(simple_ts_project)
-
-        def on_diagnostics(params):
-            uri = params.get("uri", "")
-            diags = params.get("diagnostics", [])
-            current_diagnostics[uri] = diags
-            if uri in pending_diagnostics_events:
-                pending_diagnostics_events[uri].set()
+        client = TsgoClient(simple_ts_project)
 
         try:
             await client.start()
-            client.on_notification("textDocument/publishDiagnostics", on_diagnostics)
-
             file_path = simple_ts_project / "src" / "index.ts"
             file_uri = f"file://{file_path}"
 
             # Make multiple rapid calls
             for _i in range(3):
-                clear_diagnostics_for_uri(file_uri)
-                register_diagnostics_event(file_uri)
                 await open_file(client, str(file_path), file_uri)
-                diags = await wait_for_diagnostics(file_uri, timeout=5.0)
+                diags = await fetch_diagnostics(client, file_uri)
                 await close_file(client, file_uri)
 
                 # Each call should return consistent results
@@ -1815,28 +1717,22 @@ class TestStaleDiagnosticsFix:
             await client.shutdown()
 
     @pytest.mark.asyncio
-    async def test_timeout_handling_returns_gracefully(self, simple_ts_project: Path):
-        """Test that timeout on diagnostics returns gracefully."""
-        client = VtslsClient(simple_ts_project)
+    async def test_clean_file_reports_no_diagnostics(self, simple_ts_project: Path):
+        """Test that a file without errors pulls an empty diagnostics list."""
+        client = TsgoClient(simple_ts_project)
 
-        # Don't register diagnostics handler - so event will never be set
         try:
             await client.start()
 
             file_path = simple_ts_project / "src" / "utils.ts"
             file_uri = f"file://{file_path}"
 
-            # Register event but with no handler to signal it
-            register_diagnostics_event(file_uri)
+            await open_file(client, str(file_path), file_uri)
+            result = await fetch_diagnostics(client, file_uri)
 
-            # Wait with very short timeout - should timeout and return empty
-            result = await wait_for_diagnostics(file_uri, timeout=0.1)
+            assert result == []
 
-            # Should return empty list (or whatever is cached) gracefully
-            assert isinstance(result, list)
-
-            # Event should be cleaned up
-            assert file_uri not in pending_diagnostics_events
+            await close_file(client, file_uri)
 
         finally:
             await client.shutdown()

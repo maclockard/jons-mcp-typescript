@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from jons_mcp_typescript import server
-from jons_mcp_typescript.exceptions import DocumentSyncError, ProjectLoadError
+from jons_mcp_typescript.exceptions import DocumentSyncError
 from jons_mcp_typescript.tools import linting, unified
 from jons_mcp_typescript.tools.intelligence import restart_server
 from jons_mcp_typescript.tools.language import type_info_of_reference
@@ -38,13 +38,13 @@ class Restartable:
         self.restart_count += 1
 
 
-class FakeVtslsLifecycle:
-    instances: list["FakeVtslsLifecycle"] = []
+class FakeLanguageServerLifecycle:
+    instances: list["FakeLanguageServerLifecycle"] = []
 
     def __init__(self, project_root: Path) -> None:
         self.project_root = project_root
         self.shutdown_called = False
-        FakeVtslsLifecycle.instances.append(self)
+        FakeLanguageServerLifecycle.instances.append(self)
 
     def on_notification(self, method: str, handler: Any) -> None:
         return None
@@ -109,29 +109,17 @@ class FakeTypeInfoClient:
             self.documents[uri] = params["contentChanges"][0]["text"]
 
     async def request(self, method: str, params: dict[str, Any]) -> Any:
-        if method == "workspace/executeCommand":
-            request_name = params["arguments"][0]
-            filepath = params["arguments"][1]["file"]
-            if request_name == "quickinfo":
-                return {
-                    "success": True,
-                    "body": {
-                        "displayString": (
-                            "const user: { name: string; greet(): void; }"
-                        ),
-                        "kind": "const",
-                    },
-                }
-            return {
-                "success": True,
-                "body": {
-                    "configFileName": "/project/tsconfig.json",
-                    "languageServiceDisabled": False,
-                    "fileNames": [filepath],
-                },
-            }
         if method == "textDocument/hover":
-            return {"contents": {"value": "User"}}
+            return {
+                "contents": {
+                    "kind": "markdown",
+                    "value": (
+                        "```typescript\n"
+                        "const user: { name: string; greet(): void; }\n"
+                        "```\n"
+                    ),
+                }
+            }
         if method == "textDocument/typeDefinition":
             return None
         if method == "textDocument/completion":
@@ -144,15 +132,44 @@ class FakeTypeInfoClient:
         raise AssertionError(f"unexpected request: {method}")
 
 
-class FakeProjectInfoClient:
+class FakeUnresolvedCompletionClient(FakeTypeInfoClient):
+    """Fake server that only supplies member detail via completionItem/resolve.
+
+    This is how tsgo behaves: `textDocument/completion` returns bare items and
+    the type or signature arrives from `completionItem/resolve`.
+    """
+
+    DETAILS = {
+        "name": "(property) name: string",
+        "greet": "(method) greet(): void",
+    }
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.resolved: list[str] = []
+
+    async def request(self, method: str, params: dict[str, Any]) -> Any:
+        if method == "textDocument/completion":
+            return {
+                "items": [
+                    {"kind": 10, "label": "name", "data": {"position": 1}},
+                    {"kind": 2, "label": "greet", "data": {"position": 1}},
+                ]
+            }
+        if method == "completionItem/resolve":
+            label = params["label"]
+            self.resolved.append(label)
+            return {**params, "detail": self.DETAILS[label]}
+        return await super().request(method, params)
+
+
+class FakeDiagnosticsClient:
     def __init__(self, response: Any) -> None:
         self.response = response
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
     async def request(self, method: str, params: dict[str, Any]) -> Any:
         self.calls.append((method, params))
-        if isinstance(self.response, list):
-            return self.response.pop(0)
         return self.response
 
 
@@ -193,13 +210,12 @@ async def test_check_all_fails_on_eslint_error(monkeypatch, project_file):
 
 @pytest.mark.asyncio
 async def test_restart_server_restarts_language_server_and_daemon(monkeypatch):
-    fake_vtsls = Restartable()
+    fake_server = Restartable()
     fake_daemon = Restartable()
-    server.vtsls = fake_vtsls  # type: ignore[assignment]
-    server.current_diagnostics["file:///x.ts"] = []
-    server.pending_diagnostics_events["file:///x.ts"] = object()  # type: ignore[assignment]
-    server.loaded_project_configs.add("/project/tsconfig.json")
-    server.project_file_configs["/project/src/main.ts"] = "/project/tsconfig.json"
+    server.language_server = fake_server  # type: ignore[assignment]
+    server.document_states["file:///x.ts"] = server.DocumentState(
+        version=1, content_hash="abc", is_open=True, open_count=1
+    )
     try:
         monkeypatch.setattr(
             "jons_mcp_typescript.tools.intelligence.get_daemon",
@@ -208,37 +224,31 @@ async def test_restart_server_restarts_language_server_and_daemon(monkeypatch):
 
         result = await restart_server()
 
-        assert fake_vtsls.restart_count == 1
+        assert fake_server.restart_count == 1
         assert fake_daemon.restart_count == 1
-        assert server.current_diagnostics == {}
-        assert server.pending_diagnostics_events == {}
-        assert server.loaded_project_configs == set()
-        assert server.project_file_configs == {}
+        assert server.document_states == {}
         assert result == "TypeScript server and daemon restarted"
     finally:
-        server.vtsls = None
-        server.current_diagnostics.clear()
-        server.pending_diagnostics_events.clear()
-        server.clear_project_load_cache()
+        server.language_server = None
+        server.document_states.clear()
 
 
 @pytest.mark.asyncio
-async def test_lifespan_shuts_down_vtsls_when_daemon_start_fails(monkeypatch):
+async def test_lifespan_shuts_down_language_server_when_daemon_start_fails(monkeypatch):
     with tempfile.TemporaryDirectory() as project_tmp:
         server._project_root = Path(project_tmp)
-        FakeVtslsLifecycle.instances = []
-        monkeypatch.setattr(server, "VtslsClient", FakeVtslsLifecycle)
+        FakeLanguageServerLifecycle.instances = []
+        monkeypatch.setattr(server, "TsgoClient", FakeLanguageServerLifecycle)
         monkeypatch.setattr(server, "FormatterLinterDaemon", FailingDaemonLifecycle)
         try:
             with pytest.raises(RuntimeError, match="daemon boom"):
                 async with server.lifespan(None):  # type: ignore[arg-type]
                     pass
 
-            assert FakeVtslsLifecycle.instances[0].shutdown_called is True
+            assert FakeLanguageServerLifecycle.instances[0].shutdown_called is True
         finally:
             server._project_root = None
-            server.vtsls = None
-            server.clear_project_load_cache()
+            server.language_server = None
             server.daemon = None
 
 
@@ -246,22 +256,21 @@ async def test_lifespan_shuts_down_vtsls_when_daemon_start_fails(monkeypatch):
 async def test_lifespan_starts_daemon_before_readiness(monkeypatch):
     with tempfile.TemporaryDirectory() as project_tmp:
         server._project_root = Path(project_tmp)
-        FakeVtslsLifecycle.instances = []
+        FakeLanguageServerLifecycle.instances = []
         SuccessfulDaemonLifecycle.instances = []
 
-        monkeypatch.setattr(server, "VtslsClient", FakeVtslsLifecycle)
+        monkeypatch.setattr(server, "TsgoClient", FakeLanguageServerLifecycle)
         monkeypatch.setattr(server, "FormatterLinterDaemon", SuccessfulDaemonLifecycle)
         try:
             async with server.lifespan(None):  # type: ignore[arg-type]
                 assert SuccessfulDaemonLifecycle.instances[0].start_called is True
 
             assert SuccessfulDaemonLifecycle.instances[0].shutdown_called is True
-            assert FakeVtslsLifecycle.instances[0].shutdown_called is True
+            assert FakeLanguageServerLifecycle.instances[0].shutdown_called is True
         finally:
             server._project_root = None
-            server.vtsls = None
+            server.language_server = None
             server.daemon = None
-            server.clear_project_load_cache()
 
 
 @pytest.mark.asyncio
@@ -311,175 +320,37 @@ async def test_open_file_reference_counts_overlapping_handles(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_ensure_project_loaded_requests_project_info_and_caches(tmp_path):
-    source = tmp_path / "src" / "main.ts"
-    sibling = tmp_path / "src" / "other.ts"
-    source.parent.mkdir()
-    source.write_text("export const value = 1;", encoding="utf-8")
-    sibling.write_text("export const other = 2;", encoding="utf-8")
-    config = tmp_path / "tsconfig.json"
-    config.write_text("{}", encoding="utf-8")
-    client = FakeProjectInfoClient(
+async def test_fetch_diagnostics_returns_items_from_full_report():
+    client = FakeDiagnosticsClient(
         {
-            "success": True,
-            "body": {
-                "configFileName": str(config),
-                "languageServiceDisabled": False,
-                "fileNames": [str(source), str(sibling)],
-            },
+            "kind": "full",
+            "items": [{"message": "boom", "severity": 1}],
         }
     )
 
-    server.clear_project_load_cache()
-    try:
-        first_config = await server.ensure_project_loaded(
-            client, source  # type: ignore[arg-type]
-        )
-        second_config = await server.ensure_project_loaded(
-            client, sibling  # type: ignore[arg-type]
-        )
-
-        assert client.calls == [
-            (
-                "workspace/executeCommand",
-                {
-                    "command": "typescript.tsserverRequest",
-                    "arguments": [
-                        "projectInfo",
-                        {"file": str(source.resolve()), "needFileNameList": True},
-                    ],
-                },
-            )
-        ]
-        assert first_config == str(config)
-        assert second_config == str(config)
-        assert server.loaded_project_configs == {str(config)}
-        assert server.project_file_configs[str(source.resolve())] == str(config)
-        assert server.project_file_configs[str(sibling.resolve())] == str(config)
-    finally:
-        server.clear_project_load_cache()
-
-
-@pytest.mark.asyncio
-async def test_ensure_project_loaded_preserves_original_file_config(tmp_path):
-    common_source = tmp_path / "packages" / "common" / "src" / "main.ts"
-    server_source = tmp_path / "packages" / "server" / "src" / "main.ts"
-    common_source.parent.mkdir(parents=True)
-    server_source.parent.mkdir(parents=True)
-    common_source.write_text("export const value = 1;", encoding="utf-8")
-    server_source.write_text("export const serverValue = 2;", encoding="utf-8")
-    common_config = tmp_path / "packages" / "common" / "tsconfig.json"
-    server_config = tmp_path / "packages" / "server" / "tsconfig.json"
-    common_config.write_text("{}", encoding="utf-8")
-    server_config.write_text("{}", encoding="utf-8")
-
-    client = FakeProjectInfoClient(
-        [
-            {
-                "success": True,
-                "body": {
-                    "configFileName": str(common_config),
-                    "languageServiceDisabled": False,
-                    "fileNames": [str(common_source)],
-                },
-            },
-            {
-                "success": True,
-                "body": {
-                    "configFileName": str(server_config),
-                    "languageServiceDisabled": False,
-                    "fileNames": [str(server_source), str(common_source)],
-                },
-            },
-        ]
+    diagnostics = await server.fetch_diagnostics(
+        client, "file:///project/src/main.ts"  # type: ignore[arg-type]
     )
 
-    server.clear_project_load_cache()
-    try:
-        common_key = await server.ensure_project_loaded(
-            client, common_source  # type: ignore[arg-type]
+    assert diagnostics == [{"message": "boom", "severity": 1}]
+    assert client.calls == [
+        (
+            "textDocument/diagnostic",
+            {"textDocument": {"uri": "file:///project/src/main.ts"}},
         )
-        server_key = await server.ensure_project_loaded(
-            client, server_source  # type: ignore[arg-type]
-        )
-
-        assert common_key == str(common_config)
-        assert server_key == str(server_config)
-        assert server.project_file_configs[str(common_source.resolve())] == str(
-            common_config
-        )
-        assert server.project_file_configs[str(server_source.resolve())] == str(
-            server_config
-        )
-    finally:
-        server.clear_project_load_cache()
+    ]
 
 
 @pytest.mark.asyncio
-async def test_ensure_project_loaded_retries_transient_project_info(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
-):
-    source = tmp_path / "src" / "main.ts"
-    source.parent.mkdir()
-    source.write_text("export const value = 1;", encoding="utf-8")
-    config = tmp_path / "tsconfig.json"
-    config.write_text("{}", encoding="utf-8")
-    sleep_delays: list[float] = []
+async def test_fetch_diagnostics_tolerates_reports_without_items():
+    for response in ({"kind": "unchanged", "resultId": "1"}, None, []):
+        client = FakeDiagnosticsClient(response)
 
-    async def fake_sleep(delay: float) -> None:
-        sleep_delays.append(delay)
-
-    client = FakeProjectInfoClient(
-        [
-            {"success": False},
-            {
-                "success": True,
-                "body": {
-                    "configFileName": str(config),
-                    "languageServiceDisabled": False,
-                    "fileNames": [str(source)],
-                },
-            },
-        ]
-    )
-    monkeypatch.setattr(server.asyncio, "sleep", fake_sleep)
-
-    server.clear_project_load_cache()
-    try:
-        config_key = await server.ensure_project_loaded(
-            client, source  # type: ignore[arg-type]
+        diagnostics = await server.fetch_diagnostics(
+            client, "file:///project/src/main.ts"  # type: ignore[arg-type]
         )
 
-        assert config_key == str(config)
-        assert len(client.calls) == 2
-        assert sleep_delays == [server.PROJECT_INFO_RETRY_DELAYS[0]]
-    finally:
-        server.clear_project_load_cache()
-
-
-@pytest.mark.asyncio
-async def test_ensure_project_loaded_rejects_bad_project_info(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
-):
-    source = tmp_path / "src" / "main.ts"
-    source.parent.mkdir()
-    source.write_text("export const value = 1;", encoding="utf-8")
-    client = FakeProjectInfoClient({"success": False})
-    sleep_delays: list[float] = []
-
-    async def fake_sleep(delay: float) -> None:
-        sleep_delays.append(delay)
-
-    monkeypatch.setattr(server.asyncio, "sleep", fake_sleep)
-
-    server.clear_project_load_cache()
-    try:
-        with pytest.raises(ProjectLoadError, match="invalid projectInfo response"):
-            await server.ensure_project_loaded(client, source)  # type: ignore[arg-type]
-        assert len(client.calls) == len(server.PROJECT_INFO_RETRY_DELAYS) + 1
-        assert sleep_delays == list(server.PROJECT_INFO_RETRY_DELAYS)
-    finally:
-        server.clear_project_load_cache()
+        assert diagnostics == []
 
 
 @pytest.mark.asyncio
@@ -494,7 +365,7 @@ async def test_type_info_uses_temporary_dot_completion():
         )
         fake_client = FakeTypeInfoClient()
         server._project_root = project_root
-        server.vtsls = fake_client  # type: ignore[assignment]
+        server.language_server = fake_client  # type: ignore[assignment]
         try:
             result = await type_info_of_reference("src/main.ts", line=2, character=2)
 
@@ -509,4 +380,44 @@ async def test_type_info_uses_temporary_dot_completion():
             ]
         finally:
             server._project_root = None
-            server.vtsls = None
+            server.language_server = None
+
+
+@pytest.mark.asyncio
+async def test_type_info_resolves_completion_items_missing_detail():
+    with tempfile.TemporaryDirectory() as project_tmp:
+        project_root = Path(project_tmp)
+        source_file = project_root / "src" / "main.ts"
+        source_file.parent.mkdir()
+        source_file.write_text(
+            'const user = { name: "Ada", greet() {} };\nuser;\n',
+            encoding="utf-8",
+        )
+        fake_client = FakeUnresolvedCompletionClient()
+        server._project_root = project_root
+        server.language_server = fake_client  # type: ignore[assignment]
+        try:
+            result = await type_info_of_reference("src/main.ts", line=2, character=2)
+
+            result_dict = result.model_dump(exclude_none=True)
+            assert sorted(fake_client.resolved) == ["greet", "name"]
+            assert result_dict["fields"] == [
+                {"name": "name", "type": "(property) name: string"}
+            ]
+            assert result_dict["methods"]["items"] == [
+                {"name": "greet", "signature": "(method) greet(): void"}
+            ]
+            # Resolution happens while the dotted content is still synced, so
+            # the document is restored only after the resolves complete.
+            changed_texts = [
+                params["contentChanges"][0]["text"]
+                for method, params in fake_client.notifications
+                if method == "textDocument/didChange"
+            ]
+            assert changed_texts == [
+                'const user = { name: "Ada", greet() {} };\nuser.;\n',
+                'const user = { name: "Ada", greet() {} };\nuser;\n',
+            ]
+        finally:
+            server._project_root = None
+            server.language_server = None
